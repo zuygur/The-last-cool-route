@@ -1,159 +1,188 @@
 # 42°C: The Last Cool Route
 
-A browser-based 2D pixel-art game built with Phaser 3. Manage a Mediterranean neighborhood during an extreme heatwave.
+An educational 2D urban climate-adaptation and city-planning strategy game built with **Phaser 3.55.2** and **Vanilla JavaScript** (no build system required). Designed initially for students aged ~13–18, players manage a Mediterranean neighborhood across a **2016 → 2026** regional heatwave and urban heat island scenario—investing Eco Credits (EC) in green, water, energy, and mobility infrastructure while supporting six residents and preparing for worsening climate extremes.
 
-## Quick Start
+**Play Live:** [https://the-last-cool-route.vercel.app/](https://the-last-cool-route.vercel.app/)
 
-### Option 1: Python HTTP Server (Recommended)
+---
 
-```bash
-cd last-cool-route
-python -m http.server 8080
-```
+## Screenshots
 
-Then open your browser and navigate to:
-```
-http://localhost:8080
-```
+| Main Menu | City & Infrastructure Gameplay |
+|---|---|
+| ![Main Menu](docs/screenshots/main-menu.png) | ![City Gameplay](docs/screenshots/city-gameplay.png) |
 
-### Option 2: Node.js HTTP Server
+| Climate Dashboard & Neighborhood Heat Map | Science Journal (12 Cards & Study Mode) |
+|---|---|
+| ![Climate Dashboard & Heat Map](docs/screenshots/climate-dashboard-heatmap.png) | ![Science Journal](docs/screenshots/science-journal.png) |
 
-```bash
-cd last-cool-route
-npx http-server -p 8080
-```
+| Scientific Glossary (16 Bilingual Terms) |
+|---|
+| ![Scientific Glossary](docs/screenshots/scientific-glossary.png) |
 
-Then open:
-```
-http://localhost:8080
-```
+---
 
-### Option 3: Live Server (VS Code)
+## Concept, Objective & Core Gameplay Loop
 
-1. Install the "Live Server" extension in VS Code
-2. Right-click `index.html`
-3. Select "Open with Live Server"
+The 2016 (`34°C` structural baseline) to 2026 (`38°C` structural baseline, `42°C` unadapted midday peak) contrast models a designed Mediterranean heatwave and urban heat island scenario rather than global average temperature change over a decade.
 
-## Game Features (Current Build)
+1. **Plan in 2016:** Begin Day 1 at `08:00` with `300 EC` and 4 Time Machine charges. Inspect the nine city blocks, talk to residents, and place cooling, water, clean-energy, and active-mobility infrastructure within valid map zones.
+2. **Survive Day 1 Climate Events:** Three scheduled crises trigger automatically on the active 2016 clock—**Heatwave** (`11:00`), **Water Crisis** (`14:30`), and **Flash Flood** (`18:00`). Advance forecasts warn you to prepare the right infrastructure; prepared neighborhoods earn grants (`+15 EC`), while partial or unprepared blocks suffer budget penalties (`-10 EC` / `-25 EC`) and cumulative disaster damage (`damageCount`).
+3. **Preview & Adapt in 2026:**
+   - Visiting 2026 *before* all three Day 1 events resolve opens a read-only **Early 2026 Preview** at `08:00`, showing how your early choices (including saplings maturing into full shade trees) shape the future city while keeping your 2016 clock paused.
+   - Once all three events are resolved, entering 2026 unlocks **Recovery Mode** (`1.5×` retrofit pricing for eligible measures; saplings and bus stops remain 2016-only) alongside a collapsible **2026 Readiness Card**.
+4. **Finalize 2026 Assessment:** When ready, trigger **Finalize 2026 Assessment** from the Readiness Card to evaluate all six victory criteria:
+   - Climate disasters with severe damage: **≤ 1**
+   - Resident missions completed: **≥ 3 / 6**
+   - Urban Heat Risk: **≤ 60 / 100**
+   - Water Security: **≥ 40 / 100**
+   - Clean Energy: **≥ 30 / 100**
+   - Structural Resident Wellbeing: **≥ 40 / 100**
+   - Severe collapse (`damageCount >= 3`, or `damageCount >= 2` with `< 15 EC` and no completable mission) or an unrecoverable 2016 soft-lock ends the run immediately in defeat.
 
-### Implemented
-- ✅ Main menu with start and continue flows
-- ✅ Top-down neighborhood map with interactive locations and characters
-- ✅ Click-to-select system with fixed information panel and camera-safe labels
-- ✅ HUD with era, clock, speed, temperature, Eco Credits, events, climate, and time travel controls
-- ✅ Free camera panning with mouse drag and keyboard controls
-- ✅ 2016 planning and 2026 climate comparison gameplay
-- ✅ Infrastructure placement with zone validation, cost checks, mission progress, and feedback
-- ✅ Continuous placement mode with placement ghost preview and cancel controls
-- ✅ 90-degree rotation for supported infrastructure using the `R` key
-- ✅ Functional placed Bus Stops integrated with the existing transit route system
-- ✅ Rooftop Solar and Green Roof placement at the exact selected roof position
-- ✅ Climate dashboard with indicators, history, and world-space heat map
-- ✅ Climate events with preparation requirements and resident impact feedback
-- ✅ Clear player-friendly mission and event instructions with next-step guidance
-- ✅ Balanced Urban Planning costs with displayed and validated EC deductions
-- ✅ Notification banner for builds, missions, saves, climate warnings, and placement controls
-- ✅ Local save/load with 15-second autosave and infrastructure restoration
-- ✅ Responsive landscape layout and procedural pixel-art graphics
-- ✅ ESC key support for closing active panels and placement mode
+---
 
-### Locations
-1. **Meryem's Home** - Elderly resident (residential)
-2. **Neighborhood School** - Potential cooling center (school)
-3. **Central Hospital** - Medical facility (hospital)
-4. **Sunrise Park** - Green space with natural cooling (park)
-5. **Bus Stop** - Public transportation hub (bus stop)
-6. **Cooling Center** - Safe air-conditioned space (cooling center)
-7. **Energy Station** - Power generation (energy station)
-8. **Elif's House** - Family residence (residential)
+## Implemented Systems & Features
 
-### Characters
-- **Meryem** - Elderly resident needing shelter and water
-- **Deniz** - Delivery worker with daily deliveries
-- **Elif** - Mother caring for her family
+- **Interactive First-Run Tutorial:** 10-step guided onboarding (can be toggled ON/OFF on the Title Screen, skipped at any time, or replayed from the In-Game Menu without erasing your city state).
+- **11 Urban Planning Infrastructure Measures (`src/scenes/GameScene.js`, `src/data/tasks.js`):**
+  - *Sidewalk or Park:* Plant Sapling (`2 EC`, 2016-only — matures into a shade tree in 2026), Add Bus Stop (`15 EC`, 2016-only — integrates with the bus transit route), Cooling Fountain (`10 EC` — localized pedestrian misting, consumes water), Rainwater Collector (`5 EC`).
+  - *Sidewalk:* Shade Awning (`10 EC`).
+  - *Road Lanes:* Paint Bike Lane (`5 EC`, supports continuous drag-painting and `R` rotation), Permeable Pavement (`5 EC`, `R` rotation).
+  - *Building Rooftops:* Rooftop Solar (`10 EC`, `R` rotation), Green Roof Garden (`10 EC`, `R` rotation), Water-Saving Infrastructure (`5 EC`, `R` rotation), Drought-Resistant Greens (`5 EC`, `R` rotation).
+- **9 District Blocks & 6 Resident Missions:** Explore Mediterranean Apartments Alpha, Sunrise Central Park, Neighborhood School Campus, Central District Parking Lot, Metropolitan Hospital, Apartment Blocks Beta, Clean Energy Substation, South Community Park, and Cooling Center Haven—plus 4 existing bus stops—and auto-complete missions for **Meryem Nine**, **Elif**, **Deniz**, **Ayşe**, **Hasan**, and **Zeynep** (`+40 EC` once per completed mission).
+- **Scientific Urban Climate Model (`src/systems/ClimateSystem.js`):**
+  - Continuous 24-hour raised-cosine diurnal cycle (smooth sunrise, midday plateau `12:00–17:00`, and UHI-weighted nighttime cooling) separated from time-independent structural evaluation (`structuralTemp` / `structuralWellbeing`).
+  - Complete spatial assignment across all 9 neighborhoods with zero double-counting, distinct pedestrian vs. citywide effects (e.g., Cooling Fountain provides local relief while using water; Rooftop Solar generates clean power without fake outdoor cooling), and a toggleable world-space **Heat Map** with non-color severity labels (`low`, `moderate`, `high`, `critical`).
+- **Time Machine & Era Persistence (`src/scenes/GameScene.js`, `src/systems/SaveSystem.js`):** Independent paused/resumed clocks for `2016 Past` and `2026 Present`, `1× / 2× / 4×` speed controls, Time Machine charge packs (`40 EC` when `< 4`), Save Schema v2 with legacy migration, 15-second autosave, and `pagehide` / `beforeunload` / `visibilitychange` persistence.
+- **Bilingual Localization (EN / TR) & Accessibility (`src/data/strings.js`):** Instant English and Turkish switching across menus, HUD, tutorials, events, residents, Science Journal, Glossary, and Results Screen; constrained `16:9` layout tested at `1280×720` and `900×600`; single-layer `ESC` modal closing and draggable scrollbars.
 
-## Project Structure
+---
 
-```
-src/
-├── main.js                 # Game config and initialization
-├── assets/
-│   └── graphics.js         # Placeholder asset generator
-├── objects/
-│   ├── HUD.js              # Heads-up display
-│   ├── Location.js         # Clickable map location class
-│   └── Character.js        # NPC character class
-└── scenes/
-    ├── MenuScene.js        # Main menu
-    └── GameScene.js        # Gameplay scene
-```
+## Educational Content: Science Journal & Scientific Glossary
 
-## Controls
+- **12 Bilingual Science Cards (`src/data/scienceCards.js`, `src/systems/ScienceCardSystem.js`):**
+  1. *Urban Trees, Shade & Maturation*
+  2. *Green Roofs: Thermal & Stormwater Co-Benefits*
+  3. *Permeable Pavement & Urban Infiltration*
+  4. *Rainwater Harvesting & Water Conservation*
+  5. *Cooling Fountains & Pedestrian Microclimates*
+  6. *Rooftop Solar: Clean Power vs. Outdoor Air*
+  7. *Drought-Tolerant Rooftop Vegetation*
+  8. *Bike Lanes & Low-Carbon Mobility*
+  9. *Public Transit Expansion & Shift*
+  10. *Urban Heat Island & Nighttime Heat Retention*
+  11. *Stormwater Management vs. Water Supply*
+  12. *Climate Adaptation Equity & Resident Vulnerability*
 
-- **Click** on locations and characters to view information
-- **Click** Urban Planning to choose an infrastructure item
-- **Move the cursor** over the map to preview the selected item
-- **Click** a valid location to place infrastructure
-- **R** rotates supported infrastructure by 90 degrees before placement
-- **ESC** or click **Cancel** to exit placement mode
-- **ESC** or click "Close" to close info panels
-- **⚙️ Menu** button to open the in-game menu
-- **Mouse drag / Arrow keys / WASD** to pan the map
-- Mouse hover shows clickable highlights
+  Each card follows a consistent 5-part format (**What It Does**, **How It Works**, **Scale of Impact**, **Limitations & Trade-Offs**, and **Evidence & Sources**) citing institutional/peer-reviewed literature (US EPA, IPCC AR6, WHO, WMO, UNEP, NASA, NOAA, USGS, UN-Water, UNDRR, and *Nature Cities* / *PNAS*). Cards unlock deterministically during play or can all be read freely via **Study Mode ON** without granting gameplay rewards.
 
-## Gameplay Notes
+- **16 Bilingual Glossary Terms (`src/data/glossary.js`, `src/systems/GlossarySystem.js`):** Covers *Albedo*, *Biodiversity*, *Carbon Footprint*, *Climate Adaptation*, *Climate Mitigation*, *Climate Resilience*, *Cool Roof*, *Evapotranspiration*, *Green Roof*, *Permeable Pavement*, *Rainwater Harvesting*, *Stormwater Runoff*, *Thermal Mass*, *Urban Canopy*, *Urban Heat Island*, and *Water Security*—alphabetically sorted per active language, live-searchable, cross-linked to related Science Cards, and paired with explicit scope disclaimers (e.g., clarifying that dashboard `0–100` indicators are relative educational scores rather than measured tonnes of CO₂e or formal LCA values).
 
-- New planning infrastructure must be built in **2016** so it can affect the 2026 city.
-- Rooftop Solar and Green Roof must be placed inside a valid building roof area and remain at the selected roof position.
-- Saplings planted in 2016 mature into shade trees in 2026.
-- Bike Lanes can be placed as connected segments along valid roads.
-- Newly placed Bus Stops join the existing transit route and can receive waiting passengers.
-- Mission and climate-event panels list the specific structures and locations required.
-- The placement banner displays **“Press R to rotate”** for rotatable items.
+---
 
-## Verification Status — November 1, 2026
+## Controls & How to Play
 
-- ✅ JavaScript syntax validation completed for the modified source files
-- ✅ Local HTTP server smoke test previously returned HTTP 200
-- ✅ Save/load paths include guarded localStorage access and version validation
-- ✅ Existing Phaser scenes and script loading order remain intact
-- ✅ Mission and climate-event guidance now uses player-facing instructions
-- ✅ Urban Planning costs are displayed from the same item definitions used for deductions
-- ✅ Placement instructions show the `R` rotation control for supported items
-- ⚠️ Full browser interaction QA is pending because no Chromium/Chrome/Edge automation executable is available in the current environment
-- ⚠️ The local development server was stopped by the environment under memory pressure; start it again manually when testing
-- ⚠️ Manual visual checks are still recommended for rooftop placement, rotation, HUD buttons, dashboard controls, event preparation, save/continue, and camera panning
+| Action | Input |
+|---|---|
+| Pan Map | Click & drag, `WASD`, or `Arrow` keys |
+| Inspect Locations / Residents | Left-click buildings, parks, or resident sprites |
+| Open Urban Planning | Bottom-right **Urban Planning (+)** button |
+| Place Infrastructure | Click a valid highlighted zone (drag along roads for Bike Lanes) |
+| Rotate Rotatable Items | `R` key (`90°` increments before placement) |
+| Cancel Placement / Close Top Modal | `ESC` (cancels held item first, or closes only the topmost open modal) |
+| Game Speed / Pausing | HUD `1x`, `2x`, `4x` buttons; gameplay pauses automatically behind Menus |
+| Time Travel / Climate / Events / Menu | Top HUD buttons: **Events**, **Time Machine**, **Climate**, **Menu** |
+| Scroll Science Journal & Glossary | Mouse wheel, draggable right-hand scrollbar, `↑ / ↓`, `PgUp / PgDn`, `← / →` (cards) |
 
-## Remaining Improvements
-
-- [ ] Add automated browser interaction coverage when a browser driver is available
-- [ ] Add audio effects and music
-- [ ] Replace procedural placeholder graphics with final pixel art
-- [ ] Add explicit game-over and win-state presentation
-- [ ] Complete Turkish localization across gameplay text
+---
 
 ## Technology Stack
 
-- **Phaser 3.55.2** - Game framework (from CDN)
-- **Vanilla JavaScript** - No build tools required
-- **HTML5 Canvas** - Rendering
-- **CSS3** - Styling and responsive layout
+- **Game Engine:** Phaser `3.55.2` (loaded via CDN in `index.html`)
+- **Language:** Vanilla JavaScript (ES6+ classes loaded in deterministic order—no bundler or transpiler)
+- **Rendering & Storage:** HTML5 `<canvas>` (`1280×720` `FIT` scale mode), CSS3, browser `localStorage`
+- **Graphics:** 100% procedural pixel-art and icon textures generated at runtime in `src/assets/graphics.js`
 
-## Browser Compatibility
+---
 
-Works on all modern browsers:
-- Chrome/Edge (recommended)
-- Firefox
-- Safari
-- Mobile browsers (tested on landscape)
+## Local Development & Running Tests
 
-## Development Tips
+No build step or runtime package installation is required—serve the static files over HTTP (opening `index.html` via `file://` may be restricted by browser storage/script policies). **Node.js** is only needed if you want to run the automated test suites.
 
-- Edit any JavaScript file and refresh your browser to see changes
-- Use `#debug` hash (`http://localhost:8080#debug`) for debug mode
-- All graphics are procedurally generated - no external image files needed yet
-- Phaser documentation: https://phaser.io/docs
+### 1. Run Locally
 
-## License
+```bash
+git clone https://github.com/zuygur/The-last-cool-route.git
+cd The-last-cool-route
+python -m http.server 8080
+```
 
-Created as a hackathon project - 2026
+Then open [http://localhost:8080](http://localhost:8080) in a modern browser (Chrome, Edge, Firefox, or Safari).  
+Alternatively, use `npx http-server -p 8080` or VS Code's **Live Server** extension on `index.html`. Append `?debug=1` or `#debug` in the URL for coordinate debug output if needed.
+
+### 2. Run Automated Tests (Node.js)
+
+```bash
+node tests/p1_2_science_cards.test.js
+node tests/p1_3_glossary.test.js
+node tests/p1_4_accessibility.test.js
+```
+
+---
+
+## Repository Structure
+
+```text
+├── index.html                           # Entry point, CDN Phaser 3.55.2, script order
+├── README.md
+├── docs/
+│   └── screenshots/                     # Real gameplay screenshots captured at 1280×720
+├── src/
+│   ├── main.js                          # Phaser game configuration and boot
+│   ├── assets/
+│   │   └── graphics.js                  # Procedural pixel-art texture generator
+│   ├── data/
+│   │   ├── glossary.js                  # 16 bilingual Glossary terms + cited sources
+│   │   ├── scienceCards.js              # 12 bilingual Science Cards + cited sources
+│   │   ├── strings.js                   # Full EN / TR localization dictionary
+│   │   └── tasks.js                     # Single source of truth for missions & event tasks
+│   ├── objects/
+│   │   ├── Character.js                 # Resident NPC entities and dialogue/mission hooks
+│   │   ├── HUD.js                       # Top bar (era, clock, speed, temp, EC, 4 actions)
+│   │   └── Location.js                  # Interactive neighborhood blocks and stops
+│   ├── scenes/
+│   │   ├── GameScene.js                 # Core simulation loop, placement, UI coordination
+│   │   └── MenuScene.js                 # Title Screen, In-Game Menu, Settings, Language
+│   └── systems/
+│       ├── ClimateEventSystem.js        # Day 1 crises, warnings, consequences, tabs
+│       ├── ClimateSystem.js             # 9-zone heat model, diurnal curves, Heat Map, UI
+│       ├── EndgameSystem.js             # Readiness Card, Collapse/Soft-Lock, Finalize, Results
+│       ├── GlossarySystem.js            # Searchable modal UI and Science Card linking
+│       ├── SaveSystem.js                # Schema v2 validation, legacy migration, autosave
+│       ├── ScienceCardSystem.js         # Journal UI, deterministic unlocks, Study Mode
+│       └── TutorialSystem.js            # 10-step interactive first-run onboarding & replay
+├── tests/
+│   ├── p1_2_science_cards.test.js       # 8 Science Cards integration checks
+│   ├── p1_3_glossary.test.js            # 8 Scientific Glossary checks
+│   └── p1_4_accessibility.test.js       # 7 Layout, modal ESC, scrollbar & parity checks
+└── P0_* / P1_* / PHASE_*.md             # Architecture, scientific, accessibility & QA reports
+```
+
+---
+
+## Verification Status & Known Limitations
+
+As documented in [P1_5_FINAL_VALIDATION_REPORT.md](P1_5_FINAL_VALIDATION_REPORT.md):
+- **Automated Checks:** `21/21` JavaScript files pass `node --check`, and `23/23` committed regression assertions in `tests/` (`8` Science Cards, `8` Glossary, `7` Accessibility/Layout) plus `26` phase-specific verification checks pass after the final P1-5 edits.
+- **Browser QA:** Verified at `1280×720` and `900×600` in both English and Turkish with zero console errors and zero failed local requests.
+- **Known Limitations:**
+  - Because UI controls render inside Phaser's `<canvas>`, native DOM focus outlines and ARIA screen-reader announcements are not present without a separate DOM overlay (`DEFERRED` architectural boundary).
+  - Empirical classroom learning-effectiveness trials with students aged 13–18 have not yet been conducted (`NOT TESTED`); scientific accuracy, source attribution, and clarity for ages 13–18 were validated through code and source review.
+  - Some publisher/UN links (`doi.org` PNAS, `unwater.org`, `ipcc.ch`) block automated non-browser HTTP bots (`403 Forbidden`) while remaining valid pages for standard browsers.
+
+---
+
+## Credits & License
+
+Created as a 2026 climate-education hackathon and urban-resilience simulation project (**42°C: The Last Cool Route**). No dedicated audio assets are included in this build; all visuals are generated programmatically with Phaser 3.

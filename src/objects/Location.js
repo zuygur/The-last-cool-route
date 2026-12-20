@@ -55,6 +55,18 @@ class Location {
                 this.scene.tryPlaceItem(pointer);
                 return;
             }
+            // If a character sprite or nameplate overlaps this location block,
+            // prioritize selecting the character instead of the building behind them.
+            const clickedCharacter = (this.scene.characters || []).find(chr =>
+                Math.abs(pointer.worldX - chr.x) <= 28 &&
+                pointer.worldY >= chr.y - 50 &&
+                pointer.worldY <= chr.y + 22
+            );
+            if (clickedCharacter) {
+                pointer?.event?.stopPropagation();
+                clickedCharacter.select();
+                return;
+            }
             this.select();
         });
         this.sprite.on('pointerover', () => {
@@ -107,6 +119,21 @@ class Location {
             x: this.x,
             y: this.y
         };
+    }
+
+    setLocalizedInfo(name, description) {
+        this.name = name;
+        this.description = description;
+        if (!this.label) return;
+        const labelText = this.label.getByName('text');
+        const labelBg = this.label.getByName('background');
+        if (labelText) {
+            labelText.setText(name);
+            if (labelBg) {
+                labelBg.setSize(labelText.width + 10, labelText.height + 6);
+                labelBg.setPosition(0, labelText.height / 2 + 3);
+            }
+        }
     }
 
     destroy() {

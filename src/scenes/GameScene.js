@@ -6,6 +6,10 @@ class GameScene extends Phaser.Scene {
     }
 
     init(data) {
+        this._isWorldReady = false;
+        this._suppressEscUntil = 0;
+        this._loadedFromSave = !!data?.loadSaved;
+        this._forceTutorial = (typeof data?.forceTutorial === 'boolean') ? data.forceTutorial : null;
         this.selectedLocation = null;
         this.selectedCharacter = null;
 
@@ -57,12 +61,38 @@ class GameScene extends Phaser.Scene {
             climateMemory: {},
             economyStats: { spent: 0, builds: 0 },
             climateEvents: {
-                heatwave: { status: 'pending', prepared: false, announced: false },
-                waterCrisis: { status: 'locked', prepared: false, announced: false },
-                flashFlood: { status: 'locked', prepared: false, announced: false },
-                active: null,
-                lastResolved: null
-            }
+                heatwave: { status: 'pending', warnSent: false, announced: false, prepared: false, outcome: null, consequenceApplied: false, resolvedAt: null },
+                waterCrisis: { status: 'locked', warnSent: false, announced: false, prepared: false, outcome: null, consequenceApplied: false, resolvedAt: null },
+                flashFlood: { status: 'locked', warnSent: false, announced: false, prepared: false, outcome: null, consequenceApplied: false, resolvedAt: null },
+                active: 'heatwave',
+                viewedEvent: 'heatwave',
+                lastResolved: null,
+                futureReadyNotified: false
+            },
+            elapsedMinutes: 0,
+            eraClocks: {
+                past: { day: 1, hour: 8, minute: 0, elapsedMinutes: 0, timeAccumulator: 0, visited: true },
+                future: { day: 1, hour: 8, minute: 0, elapsedMinutes: 0, timeAccumulator: 0, visited: false }
+            },
+            eventImpacts: {
+                tempDelta: 0,
+                heatDelta: 0,
+                waterDelta: 0,
+                wellbeingDelta: 0,
+                ecNet: 0,
+                damageCount: 0,
+                preparedCount: 0
+            },
+            futureAssessment: {
+                active: false,
+                finalized: false,
+                collapsed: false,
+                readyToastSent: false
+            },
+            scienceProgress: {
+                unlocked: []
+            },
+            gameEnded: null
         };
 
         const saved = data?.loadSaved ? this.readSavedGame() : null;
@@ -72,10 +102,18 @@ class GameScene extends Phaser.Scene {
             this.gameData = this.mergeSavedGameData(this.gameData, saved.gameData);
         }
 
-        this.timeAccumulator = 0;
+        this.ensureEraClocks();
+        this.syncActiveEraClockToGameData();
+        if (saved && Number.isFinite(saved.timeAccumulator) && saved.timeAccumulator >= 0 &&
+            !(saved.gameData && saved.gameData.eraClocks)) {
+            const activeClock = this.gameData.eraClocks[this.getActiveEraKey()];
+            activeClock.timeAccumulator = saved.timeAccumulator;
+            this.timeAccumulator = saved.timeAccumulator;
+        }
         this.autosaveAccumulator = 0;
         this.ignorePlacementPointerUp = false;
         this.placedItems = [];
+        this._legacyUnclaimedByEra = { past: new Set(), future: new Set() };
         this.placementMode = null;
         this.relocationTarget = null;
         this.urbanPlanningPanelVisible = false;
@@ -87,65 +125,94 @@ class GameScene extends Phaser.Scene {
         this.climateIndicatorRows = null;
         this.climateDashboardNextRefreshAt = 0;
         this.climateState = null;
-        this.climateHistory = { past: null, future: null };
-        this.climateBaseline = { past: null, future: null };
+        this.climateHistory = saved?.climateHistory
+            ? { past: saved.climateHistory.past || null, future: saved.climateHistory.future || null }
+            : { past: null, future: null };
+        this.climateBaseline = saved?.climateBaseline
+            ? { past: saved.climateBaseline.past || null, future: saved.climateBaseline.future || null }
+            : { past: null, future: null };
         this.heatMapVisible = false;
         this.heatMapOverlay = null;
+        this.heatMapLabelsOverlay = null;
         this.eventsPanelVisible = false;
         this.eventsPanel = null;
+        this._infoPanelState = null;
+        this.resultsOverlay = null;
+        this.tutorialState = null;
+        this.tutorialCard = null;
+        this.tutorialHighlight = null;
+        this.tutorialWorldHighlight = null;
+        this._tutorialCamOrigin = null;
+
+        this.climateSystem = new ClimateSystem(this);
+        this.climateEventSystem = new ClimateEventSystem(this);
+        this.endgameSystem = new EndgameSystem(this);
+        this.tutorialSystem = new TutorialSystem(this);
+        this.scienceCardSystem = typeof ScienceCardSystem !== 'undefined'
+            ? new ScienceCardSystem(this)
+            : null;
+        this.glossarySystem = typeof GlossarySystem !== 'undefined'
+            ? new GlossarySystem(this, { dataScene: this, scienceCardSystem: this.scienceCardSystem })
+            : null;
+        this.scienceCardSystem?.setGlossarySystem?.(this.glossarySystem);
     }
 
     preload() {
         Graphics.preloadAssets(this);
     }
 
+    static getSaveStorageKey() {
+        return SaveSystem.getSaveStorageKey();
+    }
+
+    static validateAndMigrateSave(parsed) {
+        return SaveSystem.validateAndMigrateSave(parsed);
+    }
+
+    static readSavedGameFromStorage() {
+        return SaveSystem.readSavedGameFromStorage();
+    }
+
+    static hasValidSavedGame() {
+        return SaveSystem.hasValidSavedGame();
+    }
+
+    static getTutorialStorageKey() {
+        return SaveSystem.getTutorialStorageKey();
+    }
+
+    static readTutorialStateFromStorage() {
+        return SaveSystem.readTutorialStateFromStorage();
+    }
+
+    static saveTutorialStateToStorage(status, step = 0) {
+        return SaveSystem.saveTutorialStateToStorage(status, step);
+    }
+
     getSaveStorageKey() {
-        return 'lastCoolRoute.save.v1';
+        return SaveSystem.getSaveStorageKey();
     }
 
     mergeSavedGameData(defaultData, savedData) {
-        const merge = (base, incoming) => {
-            if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return base;
-            Object.keys(incoming).forEach(key => {
-                if (incoming[key] && typeof incoming[key] === 'object' && !Array.isArray(incoming[key]) && base[key]) {
-                    base[key] = merge(base[key], incoming[key]);
-                } else if (incoming[key] !== undefined) {
-                    base[key] = incoming[key];
-                }
-            });
-            return base;
-        };
-        return merge(defaultData, savedData);
+        return SaveSystem.mergeSavedGameData(defaultData, savedData);
     }
 
     readSavedGame() {
-        try {
-            const raw = window.localStorage.getItem(this.getSaveStorageKey());
-            if (!raw) return null;
-            const parsed = JSON.parse(raw);
-            return parsed?.version === 1 ? parsed : null;
-        } catch (error) {
-            console.warn('Saved game could not be read:', error);
-            return null;
-        }
+        return SaveSystem.readSavedGameFromStorage();
     }
 
     saveGame(showFeedback = false) {
+        if (!this._isWorldReady || !this.gameData || !this.cameras?.main) {
+            return false;
+        }
         try {
-            const placedItems = (this.placedItems || []).map(({ sprite, ...item }) => item);
-            const payload = {
-                version: 1,
-                savedAt: new Date().toISOString(),
-                gameData: this.gameData,
-                placedItems,
-                camera: { x: this.cameras.main.scrollX, y: this.cameras.main.scrollY }
-            };
-            window.localStorage.setItem(this.getSaveStorageKey(), JSON.stringify(payload));
-            if (showFeedback) this.notify('Game saved locally.', 'success');
+            SaveSystem.writeSceneSave(this);
+            this.autosaveAccumulator = 0;
+            if (showFeedback) this.notify(Strings.get('saveToastSuccess'), 'success');
             return true;
         } catch (error) {
             console.warn('Game could not be saved:', error);
-            if (showFeedback) this.notify('Save failed on this device.', 'warning');
+            if (showFeedback) this.notify(Strings.get('saveToastFail'), 'warning');
             return false;
         }
     }
@@ -154,16 +221,118 @@ class GameScene extends Phaser.Scene {
         (this.pendingSavedPlacedItems || []).forEach(savedItem => {
             const item = this.urbanPlanningItems.find(candidate => candidate.id === savedItem.type);
             if (!item || !Number.isFinite(savedItem.x) || !Number.isFinite(savedItem.y)) return;
-            const sprite = this.add.sprite(savedItem.x, savedItem.y, item.texture2016);
+            const eraBuilt = Number.isFinite(savedItem.eraBuilt) ? savedItem.eraBuilt : 2016;
+            const sprite = this.add.sprite(savedItem.x, savedItem.y, (!this.gameData.is2016 && item.texture2026) ? item.texture2026 : item.texture2016);
             if (Number.isFinite(savedItem.rotation)) sprite.setRotation(savedItem.rotation);
-            if (!this.gameData.is2016) sprite.setTexture(item.texture2026);
             const depth = item.allowedZone === 'road' ? 85 : (item.allowedZone === 'building' ? 120 : 180);
             sprite.setDepth(depth);
-            const restoredRecord = { ...savedItem, item, type: item.id, sprite };
+            const restoredRecord = { ...savedItem, eraBuilt, item, type: item.id, sprite };
             this.placedItems.push(restoredRecord);
             if (item.id === 'busStop') this.registerFunctionalBusStop(restoredRecord);
         });
         this.pendingSavedPlacedItems = [];
+        this.syncEraVisuals();
+        this.syncEraCountersFromPlacedItems();
+        this.detectLegacyUnclaimedMissions();
+        this.scienceCardSystem?.evaluateUnlocks({}, { silent: true });
+    }
+
+    detectLegacyUnclaimedMissions() {
+        this._legacyUnclaimedByEra = { past: new Set(), future: new Set() };
+        if (typeof TaskRegistry === 'undefined' || !this.gameData?.missions) return;
+        const pastPlaced = this.getActiveEraPlacedItems(true);
+        const futurePlaced = this.getActiveEraPlacedItems(false);
+        Object.entries(TaskRegistry.missionMap).forEach(([missionKey, defs]) => {
+            if (this.gameData.missions[missionKey]) return;
+            if (!defs || !defs.length) return;
+            if (defs.every(def => !!def.check(pastPlaced))) {
+                this._legacyUnclaimedByEra.past.add(missionKey);
+            }
+            if (defs.every(def => !!def.check(futurePlaced))) {
+                this._legacyUnclaimedByEra.future.add(missionKey);
+            }
+        });
+    }
+
+    areAllClimateEventsResolved() {
+        const events = this.gameData?.climateEvents || {};
+        return ['heatwave', 'waterCrisis', 'flashFlood'].every(id => !!events[id]?.consequenceApplied);
+    }
+
+    get2026Mode() {
+        if (!this.gameData || this.gameData.is2016 !== false) return 'none';
+        return this.areAllClimateEventsResolved() ? 'recovery' : 'preview';
+    }
+
+    is2026Preview() {
+        return this.get2026Mode() === 'preview';
+    }
+
+    is2026Recovery() {
+        return this.get2026Mode() === 'recovery';
+    }
+
+    getItemCost(item, is2016 = this.gameData?.is2016 !== false) {
+        if (!item || !Number.isFinite(item.cost)) return 0;
+        if (is2016) return item.cost;
+        return Math.ceil(item.cost * 1.5);
+    }
+
+    isItemEligibleInEra(item, is2016 = this.gameData?.is2016 !== false) {
+        if (!item) return false;
+        if (is2016) return true;
+        // Early 2026 Preview is strictly read-only until all 3 Day 1 climate events resolve.
+        if (!this.areAllClimateEventsResolved()) return false;
+        return item.id !== 'sapling' && item.id !== 'busStop';
+    }
+
+    getActiveEraPlacedItems(is2016 = this.gameData?.is2016 !== false) {
+        const all = this.placedItems || [];
+        if (is2016) {
+            return all.filter(p => (p.eraBuilt || 2016) === 2016);
+        }
+        return all;
+    }
+
+    syncEraVisuals() {
+        const is2016 = this.gameData?.is2016 !== false;
+        (this.placedItems || []).forEach(record => {
+            if (!record.sprite) return;
+            const visibleInEra = is2016 ? ((record.eraBuilt || 2016) === 2016) : true;
+            record.sprite.setVisible(visibleInEra);
+            if (record.type === 'sapling' && record.item) {
+                record.sprite.setTexture(is2016 ? record.item.texture2016 : record.item.texture2026);
+            }
+        });
+    }
+
+    syncEraCountersFromPlacedItems() {
+        if (!this.gameData) return;
+        const pastItems = this.getActiveEraPlacedItems(true);
+        const futureItems = this.getActiveEraPlacedItems(false);
+        const count = (arr, type) => arr.filter(p => p.type === type).length;
+        this.gameData.pastState = {
+            ...this.gameData.pastState,
+            saplingsPlanted: count(pastItems, 'sapling'),
+            busStopsAdded: count(pastItems, 'busStop'),
+            bikeLanesAdded: count(pastItems, 'bikeLane'),
+            rainGardensAdded: count(pastItems, 'fountain'),
+            permeablePavementsAdded: count(pastItems, 'permeablePavement'),
+            rainCollectorsAdded: count(pastItems, 'rainCollector'),
+            waterSavingAdded: count(pastItems, 'waterSaving'),
+            droughtGreensAdded: count(pastItems, 'droughtGreen')
+        };
+        this.gameData.futureState = {
+            ...this.gameData.futureState,
+            matureTrees: count(futureItems, 'sapling'),
+            busStops: 1 + count(futureItems, 'busStop'),
+            bikeLanes: count(futureItems, 'bikeLane') > 0,
+            rainGardens: count(futureItems, 'fountain'),
+            permeablePavements: count(futureItems, 'permeablePavement'),
+            rainCollectors: count(futureItems, 'rainCollector'),
+            waterSaving: count(futureItems, 'waterSaving'),
+            droughtGreens: count(futureItems, 'droughtGreen')
+        };
     }
 
     registerFunctionalBusStop(placedRecord) {
@@ -186,7 +355,8 @@ class GameScene extends Phaser.Scene {
         const stop = {
             id: stopId,
             placedId: placedRecord.id,
-            name: 'Newly Built Bus Stop',
+            nameKey: 'loc_newlyBuiltStop_name',
+            name: Strings.get('loc_newlyBuiltStop_name'),
             x: placedRecord.x,
             y: placedRecord.y,
             waitingPassengers: []
@@ -201,18 +371,57 @@ class GameScene extends Phaser.Scene {
             x: routePoint.x,
             y: routePoint.y,
             stopId,
+            stopNameKey: 'loc_newlyBuiltStop_name',
             stopName: stop.name
         });
     }
 
-    clearSavedGame() {
-        try {
-            window.localStorage.removeItem(this.getSaveStorageKey());
-            return true;
-        } catch (error) {
-            console.warn('Saved game could not be cleared:', error);
-            return false;
+    getActiveEraKey() {
+        return this.gameData?.is2016 === false ? 'future' : 'past';
+    }
+
+    ensureEraClocks() {
+        if (!this.gameData) return;
+        const d = Number.isFinite(this.gameData.day) && this.gameData.day >= 1 ? Math.floor(this.gameData.day) : 1;
+        const h = Number.isFinite(this.gameData.hour) && this.gameData.hour >= 0 && this.gameData.hour < 24 ? Math.floor(this.gameData.hour) : 8;
+        const m = Number.isFinite(this.gameData.minute) && this.gameData.minute >= 0 && this.gameData.minute < 60 ? Math.floor(this.gameData.minute) : 0;
+        const el = Number.isFinite(this.gameData.elapsedMinutes) && this.gameData.elapsedMinutes >= 0
+            ? Math.floor(this.gameData.elapsedMinutes)
+            : Math.max(0, (d - 1) * 1440 + (h - 8) * 60 + m);
+        const existing = this.gameData.eraClocks || {};
+        this.gameData.eraClocks = {
+            past: SaveSystem.normalizeEraClock(existing.past, {
+                day: d, hour: h, minute: m, elapsedMinutes: el, timeAccumulator: 0, visited: true
+            }),
+            future: SaveSystem.normalizeEraClock(existing.future, {
+                day: 1, hour: 8, minute: 0, elapsedMinutes: 0, timeAccumulator: 0, visited: this.gameData.is2016 === false
+            })
+        };
+    }
+
+    flushActiveEraClockAccumulator() {
+        if (!this.gameData?.eraClocks) return;
+        const activeClock = this.gameData.eraClocks[this.getActiveEraKey()];
+        if (activeClock && Number.isFinite(this.timeAccumulator) && this.timeAccumulator >= 0) {
+            activeClock.timeAccumulator = this.timeAccumulator;
         }
+    }
+
+    syncActiveEraClockToGameData() {
+        this.ensureEraClocks();
+        const activeClock = this.gameData.eraClocks[this.getActiveEraKey()];
+        this.gameData.day = activeClock.day;
+        this.gameData.hour = activeClock.hour;
+        this.gameData.minute = activeClock.minute;
+        this.gameData.elapsedMinutes = activeClock.elapsedMinutes;
+        this.timeAccumulator = Number.isFinite(activeClock.timeAccumulator) && activeClock.timeAccumulator >= 0
+            ? activeClock.timeAccumulator
+            : 0;
+        return activeClock;
+    }
+
+    clearSavedGame() {
+        return SaveSystem.clearSavedGame();
     }
 
     create() {
@@ -236,32 +445,57 @@ class GameScene extends Phaser.Scene {
         // HUD (Fixed to camera view)
         this.hud = new HUD(this);
         this.hud.create();
+        this._lastHudTempKey = null;
         this.hud.updateClock(this.gameData.day, this.gameData.hour, this.gameData.minute);
-        this.hud.updateTemperature(this.gameData.temperature, this.gameData.is2016);
+        this.hud.updateSpeedDisplay(this.gameData.speed);
+        this.syncHudTemperature(this.gameData.temperature);
         this.hud.updateEC(this.gameData.ec);
         this.hud.updateTimeMachineCharges(this.gameData.tmCharges, this.gameData.maxTmCharges);
         this.hud.updateEra(this.gameData.is2016);
 
         this.createInfoPanel();
+        this.hideInfoPanel();
         this.createClimateDashboard();
         this.createClimateEventsPanel();
+        this.endgameSystem.create2026ReadinessUI();
         this.createNotificationBanner();
+        this.createTaskTooltip();
         this.createUrbanPlanningMenu();
         this.createPlacementBanner();
         this.restoreSavedPlacedItems();
+        if (!this.gameData.is2016 && this.locations) {
+            this.locations.forEach(loc => loc.updateEraVisual(false));
+        }
         if (this.pendingSavedCamera) {
             this.cameras.main.scrollX = Phaser.Math.Clamp(this.pendingSavedCamera.x || 0, 0, 1280);
             this.cameras.main.scrollY = Phaser.Math.Clamp(this.pendingSavedCamera.y || 0, 0, 720);
         }
+        this.refreshClimateDashboard();
+        this.updateLiveTemperature();
+        this._isWorldReady = true;
+        this._lastClockTimestamp = performance.now();
 
-        this.showInfoPanel(
-            Strings.get('welcomeTitle'),
-            Strings.get('welcomeDesc') + "\n\nTip: Click and drag anywhere on the map to pan across the district!"
-        );
+        const activeEvId = this.gameData.climateEvents?.active;
+        const activeEvWarn = !!(activeEvId && this.gameData.climateEvents?.[activeEvId]?.status === 'warning');
+        this.hud.setEventsWarning(activeEvWarn);
 
         this.escKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.ESC);
+        if (this._onGameEscKeyDown) {
+            this.input.keyboard.off('keydown-ESC', this._onGameEscKeyDown, this);
+        }
+        this._onGameEscKeyDown = (event) => {
+            if (event?.repeat) return;
+            if (!this.scene.isActive('GameScene') || this.gameData?.gameEnded) return;
+            if (this._suppressEscUntil && performance.now() < this._suppressEscUntil) return;
+            this.handleGameEsc();
+        };
+        this.input.keyboard.on('keydown-ESC', this._onGameEscKeyDown, this);
         this.rotateKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.R);
-        this.rotateKey.on('down', () => this.rotatePlacement());
+        this.rotateKey.on('down', () => {
+            if (!this.scene.isActive()) return;
+            if (this.glossarySystem?.isOpen() || this.scienceCardSystem?.isJournalOpen()) return;
+            this.rotatePlacement();
+        });
         this.cursors = this.input.keyboard.createCursorKeys();
         this.wasd = this.input.keyboard.addKeys({
             up: Phaser.Input.Keyboard.KeyCodes.W,
@@ -271,12 +505,81 @@ class GameScene extends Phaser.Scene {
         });
 
         // Mouse Drag Pan Mechanism & Click-to-Place
-        let isDragging = false;
+        this.isDragging = false;
         let startX = 0;
         let startY = 0;
         let dragDist = 0;
 
+        const resetInputState = () => {
+            this.isDragging = false;
+            this.escKey?.reset();
+            this.cursors?.left?.reset();
+            this.cursors?.right?.reset();
+            this.cursors?.up?.reset();
+            this.cursors?.down?.reset();
+            this.wasd?.left?.reset();
+            this.wasd?.right?.reset();
+            this.wasd?.up?.reset();
+            this.wasd?.down?.reset();
+        };
+
+        this.onPageHideSave = () => {
+            if (this._isWorldReady && (this.scene.isActive() || this.scene.isPaused())) {
+                this.saveGame(false);
+            }
+        };
+        this.onVisibilityChangeSave = () => {
+            if (document.visibilityState === 'hidden') {
+                this.onPageHideSave();
+            } else {
+                this._lastClockTimestamp = performance.now();
+            }
+        };
+        this.onWindowBlur = () => {
+            resetInputState();
+        };
+
+        this.onScenePause = () => {
+            resetInputState();
+            this.saveGame(false);
+        };
+        this.onSceneResume = () => {
+            this.isDragging = false;
+            this.escKey?.reset();
+            this._suppressEscUntil = performance.now() + 80;
+            this._lastClockTimestamp = performance.now();
+        };
+        this.onSceneShutdown = () => {
+            this._isWorldReady = false;
+            this.destroyTutorialUI?.();
+            if (this._onGameEscKeyDown && this.input?.keyboard) {
+                this.input.keyboard.off('keydown-ESC', this._onGameEscKeyDown, this);
+            }
+            this._onGameEscKeyDown = null;
+            this.events.off(Phaser.Scenes.Events.PAUSE, this.onScenePause);
+            this.events.off(Phaser.Scenes.Events.RESUME, this.onSceneResume);
+            if (this.handleScaleResize) {
+                this.scale.off('resize', this.handleScaleResize);
+            }
+            window.removeEventListener('pagehide', this.onPageHideSave);
+            window.removeEventListener('beforeunload', this.onPageHideSave);
+            document.removeEventListener('visibilitychange', this.onVisibilityChangeSave);
+            window.removeEventListener('blur', this.onWindowBlur);
+        };
+        window.addEventListener('pagehide', this.onPageHideSave);
+        window.addEventListener('beforeunload', this.onPageHideSave);
+        document.addEventListener('visibilitychange', this.onVisibilityChangeSave);
+        window.addEventListener('blur', this.onWindowBlur);
+        this.events.on(Phaser.Scenes.Events.PAUSE, this.onScenePause);
+        this.events.on(Phaser.Scenes.Events.RESUME, this.onSceneResume);
+        this.events.once(Phaser.Scenes.Events.SHUTDOWN, this.onSceneShutdown);
+        this.events.once(Phaser.Scenes.Events.DESTROY, this.onSceneShutdown);
+
         this.input.on('pointerdown', (pointer, gameObjects) => {
+            if (this.glossarySystem?.isOpen() || this.scienceCardSystem?.isJournalOpen()) {
+                this.ignorePlacementPointerUp = true;
+                return;
+            }
             this.ignorePlacementPointerUp = false;
             this.placementDragStart = null;
             // Only fixed panels consume pointer-down events. The Heat Map itself is
@@ -286,7 +589,7 @@ class GameScene extends Phaser.Scene {
                 pointer.y >= this.climatePanel.y && pointer.y <= this.climatePanel.y + 520;
             const insideEvents = this.eventsPanelVisible && this.eventsPanel?.visible &&
                 pointer.x >= this.eventsPanel.x && pointer.x <= this.eventsPanel.x + 520 &&
-                pointer.y >= this.eventsPanel.y && pointer.y <= this.eventsPanel.y + 300;
+                pointer.y >= this.eventsPanel.y && pointer.y <= this.eventsPanel.y + 436;
             if (insideClimate || insideEvents) return;
 
             // Other fixed UI objects must not start map dragging or trigger a map placement.
@@ -295,7 +598,7 @@ class GameScene extends Phaser.Scene {
                 return;
             }
 
-            isDragging = true;
+            this.isDragging = true;
             startX = pointer.x;
             startY = pointer.y;
             dragDist = 0;
@@ -305,7 +608,7 @@ class GameScene extends Phaser.Scene {
         });
 
         this.input.on('pointermove', (pointer) => {
-            if (isDragging) {
+            if (this.isDragging) {
                 const dx = pointer.x - startX;
                 const dy = pointer.y - startY;
                 dragDist += Math.hypot(dx, dy);
@@ -320,7 +623,7 @@ class GameScene extends Phaser.Scene {
         });
 
         this.input.on('pointerup', (pointer) => {
-            isDragging = false;
+            this.isDragging = false;
             // If in placement mode and user clicked rather than dragged
             if (this.placementMode && this.placementMode.active && dragDist >= 10 && this.placementMode.item.id === 'bikeLane' && !this.ignorePlacementPointerUp) {
                 const start = this.placementDragStart;
@@ -350,16 +653,75 @@ class GameScene extends Phaser.Scene {
                 const infoOpen = !!(this.infoPanelBg && this.infoPanelBg.visible);
                 const planningOpen = !!this.urbanPlanningPanelVisible;
 
+                if (this.glossarySystem?.isOpen() || this.scienceCardSystem?.isJournalOpen()) return;
                 if (pointer.y > 115 && !climateOpen && !infoOpen && !planningOpen) {
                     this.tryPlaceItem(pointer);
                 }
             }
         });
+
+        this._planningWheelAccum = 0;
+        this.input.on('wheel', (pointer, gameObjects, deltaX, deltaY) => {
+            if (!this.scene.isActive('GameScene') || this.gameData?.gameEnded) return;
+            if (this.glossarySystem?.isOpen() || this.scienceCardSystem?.isJournalOpen()) return;
+            if (this.urbanPlanningPanelVisible && this.planningPanel) {
+                const insidePlanning =
+                    Math.abs(pointer.x - this.planningPanel.x) <= 180 &&
+                    Math.abs(pointer.y - this.planningPanel.y) <= 270;
+                if (insidePlanning) {
+                    pointer?.event?.preventDefault?.();
+                    pointer?.event?.stopPropagation?.();
+                    this._planningWheelAccum += deltaY;
+                    while (this._planningWheelAccum >= 36) {
+                        this._planningWheelAccum -= 36;
+                        this.scrollPlanningList(1);
+                    }
+                    while (this._planningWheelAccum <= -36) {
+                        this._planningWheelAccum += 36;
+                        this.scrollPlanningList(-1);
+                    }
+                    return;
+                }
+            }
+            if (this.infoPanelBg?.visible && this.infoScrollMax > 0) {
+                const insideInfo =
+                    Math.abs(pointer.x - this.panelX) <= 192 &&
+                    Math.abs(pointer.y - this.panelY) <= 138;
+                if (insideInfo) {
+                    pointer?.event?.preventDefault?.();
+                    pointer?.event?.stopPropagation?.();
+                    const step = deltaY > 0 ? 32 : -32;
+                    this.scrollInfo(step);
+                }
+            }
+        });
+
+        // Start results overlay, first-run tutorial, or welcome panel ONLY after all
+        // keyboard, pointer, wheel, and lifecycle handlers are registered.
+        if (this.gameData.gameEnded) {
+            this.showResultsScreen(this.gameData.gameEnded);
+        } else {
+            const autoTutorial = this.shouldAutoStartTutorial();
+            if (autoTutorial) {
+                this.startTutorial(autoTutorial);
+            } else {
+                this.showWelcomePanel();
+            }
+        }
     }
 
     setGameSpeed(speed) {
         this.gameData.speed = speed;
         this.hud.updateSpeedDisplay(speed);
+        this.saveGame(false);
+    }
+
+    refreshUrbanPlanningItemTexts() {
+        if (!this.urbanPlanningItems) return;
+        this.urbanPlanningItems.forEach(item => {
+            item.name = Strings.get(`item_${item.id}_name`);
+            item.desc = Strings.get(`item_${item.id}_desc`);
+        });
     }
 
     // 4. Urban Planning Menu System (Decoupled on Bottom-Right Corner opening upwards)
@@ -367,131 +729,118 @@ class GameScene extends Phaser.Scene {
         this.urbanPlanningItems = [
             {
                 id: 'sapling',
-                name: 'Plant Sapling',
+                name: Strings.get('item_sapling_name'),
                 icon: '🌱',
                 cost: 2,
-                desc: 'Grows into a mature 2026 shade tree (-0.5°C)',
+                desc: Strings.get('item_sapling_desc'),
                 texture2016: 'item_sapling',
                 texture2026: 'item_tree_mature',
-                allowedZone: 'sidewalk_or_park',
-                coolEffect: 0.5
+                allowedZone: 'sidewalk_or_park'
             },
             {
                 id: 'busStop',
-                name: 'Add Bus Stop',
+                name: Strings.get('item_busStop_name'),
                 icon: '🚏',
                 cost: 15,
-                desc: 'Expands transit network on sidewalks',
+                desc: Strings.get('item_busStop_desc'),
                 texture2016: 'loc_busStop',
                 texture2026: 'loc_busStop',
-                allowedZone: 'sidewalk_or_park',
-                coolEffect: 0.2
+                allowedZone: 'sidewalk_or_park'
             },
             {
                 id: 'bikeLane',
-                name: 'Paint Bike Lane',
+                name: Strings.get('item_bikeLane_name'),
                 icon: '🚲',
                 cost: 5,
-                desc: 'Eco-mobility strip, encourages cycling',
+                desc: Strings.get('item_bikeLane_desc'),
                 texture2016: 'item_bikeLane',
                 texture2026: 'item_bikeLane',
-                allowedZone: 'road',
-                coolEffect: 0.3
-            },
-            {
-                id: 'shadeAwning',
-                name: 'Shade Awning',
-                icon: '⛱️',
-                cost: 10,
-                desc: 'Immediate UV & heat barrier for walkers',
-                texture2016: 'item_awning',
-                texture2026: 'item_awning',
-                allowedZone: 'sidewalk',
-                coolEffect: 0.4
-            },
-            {
-                id: 'solarRoof',
-                name: 'Rooftop Solar',
-                icon: '☀️',
-                cost: 10,
-                desc: 'Clean energy generation on roofs',
-                texture2016: 'item_solarRoof',
-                texture2026: 'item_solarRoof',
-                allowedZone: 'building',
-                coolEffect: 0.3
-            },
-            {
-                id: 'greenRoof',
-                name: 'Green Roof Garden',
-                icon: '🌿',
-                cost: 10,
-                desc: 'Living rooftop vegetation reduces heat',
-                texture2016: 'item_greenRoof',
-                texture2026: 'item_greenRoof',
-                allowedZone: 'building',
-                coolEffect: 0.6
-            },
-            {
-                id: 'fountain',
-                name: 'Cooling Fountain',
-                icon: '⛲',
-                cost: 10,
-                desc: 'Civic water misting & cooling oasis (acts like a rain garden)',
-                texture2016: 'item_fountain',
-                texture2026: 'item_fountain',
-                allowedZone: 'sidewalk_or_park',
-                coolEffect: 0.8
-            },
-            // Water management items (new for Phase 3)
-
-            {
-                id: 'permeablePavement',
-                name: 'Permeable Pavement',
-                icon: '🧱',
-                cost: 5,
-                desc: 'Rain soaks in instead of flooding — improves drainage',
-                // Reuse fountain texture until dedicated textures are added
-                texture2016: 'item_fountain',
-                texture2026: 'item_fountain',
                 allowedZone: 'road'
             },
             {
-                id: 'rainCollector',
-                name: 'Rainwater Collector',
-                icon: '🪣',
-                cost: 5,
-                desc: 'Collects runoff for safer water storage during dry periods',
-                // Reuse fountain texture until dedicated textures are added
+                id: 'shadeAwning',
+                name: Strings.get('item_shadeAwning_name'),
+                icon: '⛱️',
+                cost: 10,
+                desc: Strings.get('item_shadeAwning_desc'),
+                texture2016: 'item_awning',
+                texture2026: 'item_awning',
+                allowedZone: 'sidewalk'
+            },
+            {
+                id: 'solarRoof',
+                name: Strings.get('item_solarRoof_name'),
+                icon: '☀️',
+                cost: 10,
+                desc: Strings.get('item_solarRoof_desc'),
+                texture2016: 'item_solarRoof',
+                texture2026: 'item_solarRoof',
+                allowedZone: 'building'
+            },
+            {
+                id: 'greenRoof',
+                name: Strings.get('item_greenRoof_name'),
+                icon: '🌿',
+                cost: 10,
+                desc: Strings.get('item_greenRoof_desc'),
+                texture2016: 'item_greenRoof',
+                texture2026: 'item_greenRoof',
+                allowedZone: 'building'
+            },
+            {
+                id: 'fountain',
+                name: Strings.get('item_fountain_name'),
+                icon: '⛲',
+                cost: 10,
+                desc: Strings.get('item_fountain_desc'),
                 texture2016: 'item_fountain',
                 texture2026: 'item_fountain',
                 allowedZone: 'sidewalk_or_park'
             },
             {
+                id: 'permeablePavement',
+                name: Strings.get('item_permeablePavement_name'),
+                icon: '🧱',
+                cost: 5,
+                desc: Strings.get('item_permeablePavement_desc'),
+                texture2016: 'item_permeablePavement',
+                texture2026: 'item_permeablePavement',
+                allowedZone: 'road'
+            },
+            {
+                id: 'rainCollector',
+                name: Strings.get('item_rainCollector_name'),
+                icon: '🪣',
+                cost: 5,
+                desc: Strings.get('item_rainCollector_desc'),
+                texture2016: 'item_rainCollector',
+                texture2026: 'item_rainCollector',
+                allowedZone: 'sidewalk_or_park'
+            },
+            {
                 id: 'waterSaving',
-                name: 'Water-Saving Infrastructure',
+                name: Strings.get('item_waterSaving_name'),
                 icon: '🚰',
                 cost: 5,
-                desc: 'Reduces daily water waste during drought periods',
-                // Reuse fountain texture until dedicated textures are added
-                texture2016: 'item_fountain',
-                texture2026: 'item_fountain',
+                desc: Strings.get('item_waterSaving_desc'),
+                texture2016: 'item_waterSaving',
+                texture2026: 'item_waterSaving',
                 allowedZone: 'building'
             },
             {
                 id: 'droughtGreen',
-                name: 'Drought-Resistant Greens',
+                name: Strings.get('item_droughtGreen_name'),
                 icon: '🌵',
                 cost: 5,
-                desc: 'Lower water-demand vegetation for resilient neighborhoods',
-                // Reuse fountain texture until dedicated textures are added
-                texture2016: 'item_fountain',
-                texture2026: 'item_fountain',
+                desc: Strings.get('item_droughtGreen_desc'),
+                texture2016: 'item_droughtGreen',
+                texture2026: 'item_droughtGreen',
                 allowedZone: 'building'
             }
         ];
 
         // Dedicated Plus Button at Bottom-Right Corner (x: 1230, y: 680)
-        const btn = this.add.text(1230, 680, '🏗️ Urban Planning (+)', {
+        const btn = this.add.text(1230, 680, Strings.get('urbanPlanningBtn'), {
             fontSize: '15px',
             fontFamily: 'Arial',
             color: '#ffffff',
@@ -507,91 +856,177 @@ class GameScene extends Phaser.Scene {
         btn.on('pointerdown', () => this.toggleUrbanPlanningPanel());
         this.plusBtn = btn;
 
-        // Slide-Out Panel positioned at Bottom-Right opening upwards (x: 1230, y: 410)
-        this.planningPanel = this.add.container(1115, 410);
+        // Slide-Out Panel positioned at Bottom-Right opening upwards (x: 1094, y: 412)
+        this.planningPanel = this.add.container(1094, 412);
         this.planningPanel.setScrollFactor(0);
         this.planningPanel.setDepth(2600);
         this.planningPanel.setVisible(false);
         this.planningPanel.ignoreCull = true;
 
-        const bg = this.add.rectangle(0, 0, 310, 520, 0x0f172a, 0.96);
+        const bg = this.add.rectangle(0, 0, 348, 524, 0x0f172a, 0.97);
         bg.setScrollFactor(0);
         bg.ignoreCull = true;
         bg.setInteractive();
         bg.on('pointerdown', pointer => pointer?.event?.stopPropagation());
-        const border = this.add.rectangle(0, 0, 314, 524, 0x38bdf8, 1);
+        const border = this.add.rectangle(0, 0, 352, 528, 0x38bdf8, 1);
         border.setScrollFactor(0);
         border.ignoreCull = true;
         border.setDepth(-1);
         this.planningPanel.add([border, bg]);
 
-        this.planningTitle = this.add.text(-140, -240, '🏗️ Urban Planning (2016)', {
-            fontSize: '17px',
+        this.planningTitle = this.add.text(-160, -244, Strings.get('urbanPlanningTitle2016'), {
+            fontSize: '16px',
             fontFamily: 'Arial',
             color: '#7dd3fc',
             fontStyle: 'bold'
         });
-        this.planningSubtitle = this.add.text(-140, -215, 'Select an initiative to place on the map:', {
-            fontSize: '12px',
+        this.planningSubtitle = this.add.text(-160, -222, Strings.get('urbanPlanningSub2016'), {
+            fontSize: '11px',
             fontFamily: 'Arial',
-            color: '#cbd5e1'
+            color: '#cbd5e1',
+            wordWrap: { width: 282 }
         });
 
         // Phase 3: update list-size hint when we add new infrastructure categories
-        const closeBtn = this.add.text(130, -242, '✕', {
+        const closeBtn = this.add.text(160, -246, '✕', {
             fontSize: '15px',
             fontFamily: 'Arial',
             color: '#f43f5e',
             backgroundColor: '#1e293b',
-            padding: { x: 5, y: 2 }
-        });
+            padding: { x: 6, y: 2 }
+        }).setOrigin(1, 0);
         closeBtn.setInteractive({ useHandCursor: true });
-        closeBtn.on('pointerdown', () => this.toggleUrbanPlanningPanel(false));
+        closeBtn.on('pointerover', () => closeBtn.setStyle({ backgroundColor: '#334155', color: '#fda4af' }));
+        closeBtn.on('pointerout', () => closeBtn.setStyle({ backgroundColor: '#1e293b', color: '#f43f5e' }));
+        closeBtn.on('pointerdown', pointer => {
+            pointer?.event?.stopPropagation();
+            this.toggleUrbanPlanningPanel(false);
+        });
 
-        this.scrollUpBtn = this.add.text(115, -185, '▲', {
-            fontSize: '14px',
+        this.scrollUpBtn = this.add.text(92, 232, '▲', {
+            fontSize: '13px',
             fontFamily: 'Arial',
             color: '#38bdf8',
             backgroundColor: '#1e293b',
-            padding: { x: 6, y: 3 }
-        });
+            padding: { x: 8, y: 3 }
+        }).setOrigin(0.5);
         this.scrollUpBtn.setInteractive({ useHandCursor: true });
-        this.scrollUpBtn.on('pointerdown', () => this.scrollPlanningList(-1));
+        this.scrollUpBtn.on('pointerover', () => this.scrollUpBtn.setStyle({ backgroundColor: '#334155' }));
+        this.scrollUpBtn.on('pointerout', () => this.scrollUpBtn.setStyle({ backgroundColor: '#1e293b' }));
+        this.scrollUpBtn.on('pointerdown', pointer => {
+            pointer?.event?.stopPropagation();
+            this.scrollPlanningList(-1);
+        });
 
-        this.scrollDownBtn = this.add.text(115, 220, '▼', {
-            fontSize: '14px',
+        this.scrollDownBtn = this.add.text(132, 232, '▼', {
+            fontSize: '13px',
             fontFamily: 'Arial',
             color: '#38bdf8',
             backgroundColor: '#1e293b',
-            padding: { x: 6, y: 3 }
-        });
+            padding: { x: 8, y: 3 }
+        }).setOrigin(0.5);
         this.scrollDownBtn.setInteractive({ useHandCursor: true });
-        this.scrollDownBtn.on('pointerdown', () => this.scrollPlanningList(1));
+        this.scrollDownBtn.on('pointerover', () => this.scrollDownBtn.setStyle({ backgroundColor: '#334155' }));
+        this.scrollDownBtn.on('pointerout', () => this.scrollDownBtn.setStyle({ backgroundColor: '#1e293b' }));
+        this.scrollDownBtn.on('pointerdown', pointer => {
+            pointer?.event?.stopPropagation();
+            this.scrollPlanningList(1);
+        });
 
-        this.scrollPageText = this.add.text(-140, 225, 'Showing 1-5 of 7 items', {
+        this.scrollPageText = this.add.text(-160, 232, 'Showing 1-5 of 7 items', {
             fontSize: '11px',
             fontFamily: 'Arial',
-            color: '#64748b'
+            color: '#94a3b8'
+        }).setOrigin(0, 0.5);
+
+        // Right-side draggable scrollbar track + thumb
+        this._planningScrollTrackTop = -176;
+        this._planningScrollTrackH = 382;
+        this.planningScrollTrack = this.add.rectangle(160, this._planningScrollTrackTop + this._planningScrollTrackH / 2, 10, this._planningScrollTrackH, 0x1e293b, 1);
+        this.planningScrollTrack.setStrokeStyle(1, 0x334155);
+        this.planningScrollTrack.setInteractive({ useHandCursor: true });
+        this.planningScrollTrack.on('pointerdown', (pointer) => {
+            pointer?.event?.stopPropagation();
+            const maxScroll = Math.max(0, this.urbanPlanningItems.length - 5);
+            if (maxScroll <= 0) return;
+            const localY = pointer.y - this.planningPanel.y;
+            const ratio = Phaser.Math.Clamp((localY - this._planningScrollTrackTop) / this._planningScrollTrackH, 0, 1);
+            this.planningScrollIndex = Math.round(ratio * maxScroll);
+            this.renderUrbanPlanningCards();
         });
 
-        [this.planningTitle, this.planningSubtitle, closeBtn, this.scrollUpBtn, this.scrollDownBtn, this.scrollPageText].forEach(element => {
+        this.planningScrollThumb = this.add.rectangle(160, this._planningScrollTrackTop + 40, 10, 80, 0x38bdf8, 1);
+        this.planningScrollThumb.setInteractive({ useHandCursor: true, draggable: true });
+        this.input.setDraggable(this.planningScrollThumb);
+        this.planningScrollThumb.on('pointerover', () => this.planningScrollThumb?.setFillStyle(0x7dd3fc));
+        this.planningScrollThumb.on('pointerout', () => this.planningScrollThumb?.setFillStyle(0x38bdf8));
+        this.planningScrollThumb.on('pointerdown', pointer => pointer?.event?.stopPropagation());
+        this.planningScrollThumb.on('drag', (pointer, dragX, dragY) => {
+            const maxScroll = Math.max(0, this.urbanPlanningItems.length - 5);
+            if (maxScroll <= 0) return;
+            const thumbH = this.planningScrollThumb.height || 80;
+            const minCenterY = this._planningScrollTrackTop + thumbH / 2;
+            const maxCenterY = this._planningScrollTrackTop + this._planningScrollTrackH - thumbH / 2;
+            const clampedY = Phaser.Math.Clamp(dragY, minCenterY, maxCenterY);
+            const span = Math.max(1, maxCenterY - minCenterY);
+            const nextIdx = Math.round(((clampedY - minCenterY) / span) * maxScroll);
+            if (nextIdx !== this.planningScrollIndex) {
+                this.planningScrollIndex = nextIdx;
+                this.renderUrbanPlanningCards();
+            } else {
+                this.planningScrollThumb.y = clampedY;
+            }
+        });
+
+        [
+            this.planningTitle, this.planningSubtitle, closeBtn,
+            this.scrollUpBtn, this.scrollDownBtn, this.scrollPageText,
+            this.planningScrollTrack, this.planningScrollThumb
+        ].forEach(element => {
             element.setScrollFactor(0);
             element.ignoreCull = true;
         });
-        this.cardsContainer = this.add.container(0, 0);
+        this.cardsContainer = this.add.container(-10, 0);
         this.cardsContainer.setScrollFactor(0);
         this.cardsContainer.ignoreCull = true;
-        this.planningPanel.add([this.planningTitle, this.planningSubtitle, closeBtn, this.scrollUpBtn, this.scrollDownBtn, this.scrollPageText, this.cardsContainer]);
+        this.planningPanel.add([
+            this.planningTitle, this.planningSubtitle, closeBtn,
+            this.scrollUpBtn, this.scrollDownBtn, this.scrollPageText,
+            this.planningScrollTrack, this.planningScrollThumb, this.cardsContainer
+        ]);
 
         this.renderUrbanPlanningCards();
+        this.setContainerInputEnabled(this.planningPanel, false);
+    }
+
+    setContainerInputEnabled(container, enabled) {
+        if (!container || !container.list) return;
+        container.list.forEach(child => {
+            if (child.input) {
+                child.input.enabled = enabled;
+            }
+            if (child.list) {
+                this.setContainerInputEnabled(child, enabled);
+            }
+        });
     }
 
     toggleUrbanPlanningPanel(forceState) {
         this.urbanPlanningPanelVisible = (forceState !== undefined) ? forceState : !this.urbanPlanningPanelVisible;
         this.planningPanel.setVisible(this.urbanPlanningPanelVisible);
+        this.setContainerInputEnabled(this.planningPanel, this.urbanPlanningPanelVisible);
+        if (this.plusBtn) {
+            this.plusBtn.setVisible(!this.urbanPlanningPanelVisible);
+        }
 
-        if (this.urbanPlanningPanelVisible) {
+        if (!this.urbanPlanningPanelVisible) {
+            this.hideTaskTooltip?.();
+        } else {
             this.renderUrbanPlanningCards();
+            this.notifyTutorialAction('planningOpened');
+        }
+        if (this.tutorialState?.active) {
+            this.updateTutorialHighlight();
         }
     }
 
@@ -603,103 +1038,125 @@ class GameScene extends Phaser.Scene {
 
     renderUrbanPlanningCards() {
         this.cardsContainer.removeAll(true);
+        this.refreshUrbanPlanningItemTexts();
 
-        if (!this.gameData.is2016) {
-            this.planningTitle.setText('🏗️ Urban Planning [Locked]');
-            this.planningTitle.setColor('#ef4444');
-            this.planningSubtitle.setText('⚠️ Travel to 2016 via Time Machine to shape future!');
-            this.planningSubtitle.setColor('#f87171');
+        const previewLocked = this.is2026Preview();
+        if (previewLocked) {
+            this.planningTitle.setText(Strings.get('urbanPlanningTitlePreview'));
+            this.planningTitle.setColor('#f59e0b');
+            this.planningSubtitle.setText(Strings.get('urbanPlanningSubPreview'));
+            this.planningSubtitle.setColor('#fde68a');
+        } else if (!this.gameData.is2016) {
+            this.planningTitle.setText(Strings.get('urbanPlanningTitle2026'));
+            this.planningTitle.setColor('#fbbf24');
+            this.planningSubtitle.setText(Strings.get('urbanPlanningSub2026'));
+            this.planningSubtitle.setColor('#fde68a');
         } else {
-            this.planningTitle.setText('🏗️ Urban Planning (2016)');
+            this.planningTitle.setText(Strings.get('urbanPlanningTitle2016'));
             this.planningTitle.setColor('#38bdf8');
-            this.planningSubtitle.setText('Select an initiative to place on the map:');
+            this.planningSubtitle.setText(Strings.get('urbanPlanningSub2016'));
             this.planningSubtitle.setColor('#94a3b8');
         }
 
         const visibleItems = this.urbanPlanningItems.slice(this.planningScrollIndex, this.planningScrollIndex + 5);
-        this.scrollPageText.setText(`Showing ${this.planningScrollIndex + 1}-${this.planningScrollIndex + visibleItems.length} of ${this.urbanPlanningItems.length} items`);
+        this.scrollPageText.setText(Strings.get('urbanPlanningShowing', {
+            start: this.planningScrollIndex + 1,
+            end: this.planningScrollIndex + visibleItems.length,
+            total: this.urbanPlanningItems.length
+        }));
+        this.updatePlanningScrollbar();
 
         visibleItems.forEach((item, index) => {
-            const cardY = -150 + (index * 75);
+            const cardY = -142 + (index * 74);
             const card = this.add.container(0, cardY);
             card.setScrollFactor(0);
             card.ignoreCull = true;
             card.setDepth(1);
 
-            const cardBg = this.add.rectangle(0, 0, 290, 68, 0x1e293b, 1);
+            const eligibleInEra = this.isItemEligibleInEra(item);
+            const cardBg = this.add.rectangle(0, 0, 298, 68, eligibleInEra ? 0x1e293b : 0x111827, 1);
             cardBg.setScrollFactor(0);
             cardBg.ignoreCull = true;
             cardBg.setDepth(1);
-            cardBg.setStrokeStyle(1, 0x334155);
-            cardBg.setInteractive({ useHandCursor: this.gameData.is2016 });
+            cardBg.setStrokeStyle(1, eligibleInEra ? 0x334155 : 0x1f2937);
+            cardBg.setInteractive({ useHandCursor: eligibleInEra });
 
             cardBg.on('pointerover', () => {
-                if (this.gameData.is2016) {
+                if (eligibleInEra) {
                     cardBg.setFillStyle(0x334155);
                     cardBg.setStrokeStyle(2, 0x38bdf8);
                 }
             });
             cardBg.on('pointerout', () => {
-                cardBg.setFillStyle(0x1e293b);
-                cardBg.setStrokeStyle(1, 0x334155);
+                cardBg.setFillStyle(eligibleInEra ? 0x1e293b : 0x111827);
+                cardBg.setStrokeStyle(1, eligibleInEra ? 0x334155 : 0x1f2937);
             });
             cardBg.on('pointerdown', pointer => {
                 pointer?.event?.stopPropagation();
                 this.ignorePlacementPointerUp = true;
-                if (this.gameData.is2016) {
-                    this.enterPlacementMode(item);
-                }
+                this.enterPlacementMode(item);
             });
 
-            const icon = this.add.text(-125, -2, item.icon, { fontSize: '22px' });
-            icon.setOrigin(0, 0.5);
+            const previewBg = this.add.rectangle(-122, 0, 38, 38, 0x0f172a, 0.95);
+            previewBg.setStrokeStyle(1, 0x334155);
+            const previewTex = (!this.gameData.is2016 && item.texture2026) ? item.texture2026 : item.texture2016;
+            const icon = this.add.sprite(-122, 0, previewTex);
+            const previewScale = Math.min(30 / Math.max(1, icon.width), 30 / Math.max(1, icon.height), 1.5);
+            icon.setScale(previewScale);
+            if (!eligibleInEra) icon.setAlpha(0.45);
 
-            const title = this.add.text(-90, -22, item.name, {
-                fontSize: '14px',
-                fontFamily: 'Arial',
-                color: '#f8fafc',
-                fontStyle: 'bold'
-            });
-
-            const desc = this.add.text(-90, -4, item.desc, {
-                fontSize: '11px',
-                fontFamily: 'Arial',
-                color: '#cbd5e1',
-                wordWrap: { width: 175 }
-            });
-
-            const costBadge = this.add.text(92, -22, `🪙 ${item.cost} EC`, {
+            const title = this.add.text(-96, -24, item.name, {
                 fontSize: '12px',
                 fontFamily: 'Arial',
-                color: this.gameData.ec >= item.cost ? '#facc15' : '#ef4444',
-                fontStyle: 'bold'
+                color: eligibleInEra ? '#f8fafc' : '#94a3b8',
+                fontStyle: 'bold',
+                wordWrap: { width: 158 }
             });
 
-            [icon, title, desc, costBadge].forEach(element => {
+            const desc = this.add.text(-96, -5, item.desc, {
+                fontSize: '11px',
+                fontFamily: 'Arial',
+                color: eligibleInEra ? '#cbd5e1' : '#64748b',
+                wordWrap: { width: 158 }
+            });
+
+            const effectiveCost = this.getItemCost(item);
+            const costBadge = this.add.text(140, -24, Strings.get('costEcBadge', { cost: effectiveCost }), {
+                fontSize: '12px',
+                fontFamily: 'Arial',
+                color: !eligibleInEra ? '#64748b' : (this.gameData.ec >= effectiveCost ? '#facc15' : '#f87171'),
+                fontStyle: 'bold'
+            }).setOrigin(1, 0);
+
+            [previewBg, icon, title, desc, costBadge].forEach(element => {
                 element.setScrollFactor(0);
                 element.ignoreCull = true;
                 element.setDepth(2);
             });
 
-            const placeBtn = this.add.text(95, 10, 'Place 🎯', {
-                fontSize: '12px',
+            const placeLabel = eligibleInEra
+                ? Strings.get('placeBtn')
+                : (previewLocked ? Strings.get('itemPreviewLockedBadge') : Strings.get('item2016OnlyBadge'));
+            const placeBtn = this.add.text(140, 14, placeLabel, {
+                fontSize: '11px',
                 fontFamily: 'Arial',
-                color: '#0f172a',
-                backgroundColor: this.gameData.is2016 && this.gameData.ec >= item.cost ? '#38bdf8' : '#64748b',
-                padding: { x: 6, y: 3 }
+                color: eligibleInEra && this.gameData.ec >= effectiveCost ? '#0f172a' : '#cbd5e1',
+                fontStyle: 'bold',
+                backgroundColor: eligibleInEra && this.gameData.ec >= effectiveCost ? '#38bdf8' : '#334155',
+                padding: { x: 7, y: 3 }
             });
-            placeBtn.setOrigin(0.5);
+            placeBtn.setOrigin(1, 0.5);
             placeBtn.setScrollFactor(0);
             placeBtn.ignoreCull = true;
             placeBtn.setDepth(3);
-            placeBtn.setInteractive({ useHandCursor: this.gameData.is2016 });
+            placeBtn.setInteractive({ useHandCursor: eligibleInEra });
             placeBtn.on('pointerdown', pointer => {
                 pointer?.event?.stopPropagation();
                 this.ignorePlacementPointerUp = true;
-                if (this.gameData.is2016) this.enterPlacementMode(item);
+                this.enterPlacementMode(item);
             });
 
-            card.add([cardBg, icon, title, desc, costBadge, placeBtn]);
+            card.add([cardBg, previewBg, icon, title, desc, costBadge, placeBtn]);
             this.cardsContainer.add(card);
         });
     }
@@ -709,51 +1166,101 @@ class GameScene extends Phaser.Scene {
         this.placementBanner = this.add.container(640, 94);
         this.placementBanner.setScrollFactor(0);
         this.placementBanner.setDepth(3000);
+        this.placementBanner.ignoreCull = true;
         this.placementBanner.setVisible(false);
 
-        const bannerBg = this.add.rectangle(0, 0, 780, 40, 0x0f172a, 0.95);
-        const bannerBorder = this.add.rectangle(0, 0, 784, 44, 0x38bdf8, 1);
-        bannerBorder.setDepth(-1);
+        const bannerBorder = this.add.rectangle(0, 0, 864, 44, 0x38bdf8, 1);
+        const bannerBg = this.add.rectangle(0, 0, 860, 40, 0x0f172a, 0.96);
+        bannerBg.setInteractive();
+        bannerBg.on('pointerdown', pointer => {
+            pointer?.event?.stopPropagation();
+            this.ignorePlacementPointerUp = true;
+        });
 
-        this.placementBannerText = this.add.text(-360, 0, '', {
-            fontSize: '13px',
+        this.placementBannerText = this.add.text(-414, 0, '', {
+            fontSize: '12px',
             fontFamily: 'Arial',
             color: '#f8fafc',
             fontStyle: 'bold'
         });
         this.placementBannerText.setOrigin(0, 0.5);
 
-        const cancelBtn = this.add.text(380, 0, '✕ Cancel (ESC)', {
-            fontSize: '12px',
-            fontFamily: 'Arial',
-            color: '#f43f5e',
-            backgroundColor: '#1e293b',
-            padding: { x: 8, y: 4 }
-        });
-        cancelBtn.setOrigin(1, 0.5);
-        cancelBtn.setInteractive({ useHandCursor: true });
-        cancelBtn.on('pointerdown', pointer => {
+        const cancelBg = this.add.rectangle(362, 0, 120, 28, 0x1e293b, 1);
+        cancelBg.setStrokeStyle(1, 0xf43f5e);
+        cancelBg.setInteractive({ useHandCursor: true });
+        cancelBg.on('pointerover', () => cancelBg.setFillStyle(0x334155));
+        cancelBg.on('pointerout', () => cancelBg.setFillStyle(0x1e293b));
+        cancelBg.on('pointerdown', pointer => {
             pointer?.event?.stopPropagation();
             this.ignorePlacementPointerUp = true;
             this.cancelPlacementMode();
         });
+        this.cancelPlacementBg = cancelBg;
 
-        this.placementBanner.add([bannerBorder, bannerBg, this.placementBannerText, cancelBtn]);
+        const cancelBtn = this.add.text(362, 0, Strings.get('cancelEsc'), {
+            fontSize: '12px',
+            fontFamily: 'Arial',
+            color: '#f43f5e',
+            fontStyle: 'bold'
+        });
+        cancelBtn.setOrigin(0.5);
+        this.cancelPlacementBtn = cancelBtn;
+
+        [bannerBorder, bannerBg, this.placementBannerText, cancelBg, cancelBtn].forEach(el => {
+            el.setScrollFactor(0);
+            el.ignoreCull = true;
+        });
+
+        this.placementBanner.add([bannerBorder, bannerBg, this.placementBannerText, cancelBg, cancelBtn]);
+    }
+
+    updatePlanningScrollbar() {
+        if (!this.planningScrollThumb || !this.planningScrollTrack) return;
+        const total = this.urbanPlanningItems.length || 1;
+        const maxScroll = Math.max(0, total - 5);
+        const trackTop = this._planningScrollTrackTop ?? -176;
+        const trackH = this._planningScrollTrackH ?? 382;
+        const thumbH = Math.max(44, Math.round(trackH * Math.min(1, 5 / total)));
+        this.planningScrollThumb.setSize(10, thumbH);
+        this.planningScrollThumb.setDisplaySize?.(10, thumbH);
+        this.planningScrollThumb.updateDisplayOrigin?.();
+        this.planningScrollThumb.height = thumbH;
+        const travel = Math.max(0, trackH - thumbH);
+        const ratio = maxScroll > 0 ? (this.planningScrollIndex / maxScroll) : 0;
+        this.planningScrollThumb.y = trackTop + thumbH / 2 + ratio * travel;
+        const show = maxScroll > 0;
+        this.planningScrollTrack.setVisible(show);
+        this.planningScrollThumb.setVisible(show);
     }
 
     enterPlacementMode(item) {
+        if (this.is2026Preview()) {
+            this.showInfoPanel(Strings.get('previewLockedTitle'), Strings.get('previewLockedBody'), 'info');
+            return;
+        }
+
         if (item.id === 'sapling' && !this.gameData.is2016) {
-            this.showInfoPanel('Trees Are 2016 Only', 'New trees can only be planted in 2016. Existing saplings become mature trees in 2026.', 'info');
+            this.showInfoPanel(Strings.get('trees2016OnlyTitle'), Strings.get('trees2016OnlyBody'), 'info');
             return;
         }
 
-        if (!this.gameData.is2016) {
-            this.showInfoPanel('Future Era Locked', 'Urban planning initiatives must be built in 2016 so they mature in 2026!', 'info');
+        if (item.id === 'busStop' && !this.gameData.is2016) {
+            this.showInfoPanel(Strings.get('busStop2016OnlyTitle'), Strings.get('busStop2016OnlyBody'), 'info');
             return;
         }
 
-        if (this.gameData.ec < item.cost) {
-            this.showInfoPanel('Insufficient Eco Credits', `You have ${this.gameData.ec} EC, but need ${item.cost} EC to build ${item.name}.`, 'info');
+        if (!this.isItemEligibleInEra(item)) {
+            this.showInfoPanel(Strings.get('futureLockedTitle'), Strings.get('futureLockedBody'), 'info');
+            return;
+        }
+
+        const itemCost = this.getItemCost(item);
+        if (this.gameData.ec < itemCost) {
+            this.showInfoPanel(
+                Strings.get('insufficientEcTitle'),
+                Strings.get('insufficientEcBody', { ec: this.gameData.ec, cost: itemCost, name: item.name }),
+                'info'
+            );
             return;
         }
 
@@ -770,8 +1277,14 @@ class GameScene extends Phaser.Scene {
         };
 
         this.placementBanner.setVisible(true);
-        this.placementBannerText.setText(`🎯 Placing: ${item.icon} ${item.name} (${item.cost} EC) — Move cursor over map${this.getPlacementRotationHint(item)}`);
+        this.placementBannerText.setText(Strings.get('placingPrompt', {
+            icon: item.icon,
+            name: item.name,
+            cost: itemCost,
+            hint: this.getPlacementRotationHint(item)
+        }));
         this.placementBannerText.setColor('#f8fafc');
+        this.endgameSystem?.refresh2026ReadinessUI?.();
 
         if (this.placementGhost) this.placementGhost.destroy();
         const pointer = this.input.activePointer;
@@ -781,11 +1294,12 @@ class GameScene extends Phaser.Scene {
         this.placementGhost.setDepth(2500);
         this.placementGhost.setAlpha(0.75);
         this.placementGhost.setRotation(this.placementMode.rotation);
+        if (this.tutorialState?.active) this.updateTutorialHighlight();
     }
 
     getPlacementRotationHint(item) {
         const rotatable = ['busStop', 'bikeLane', 'shadeAwning', 'solarRoof', 'greenRoof', 'permeablePavement'];
-        return rotatable.includes(item?.id) ? ' | Press R to rotate' : '';
+        return rotatable.includes(item?.id) ? Strings.get('rotateHint') : '';
     }
 
     rotatePlacement() {
@@ -795,7 +1309,13 @@ class GameScene extends Phaser.Scene {
         if (!rotatable.includes(item.id)) return;
         this.placementMode.rotation = (this.placementMode.rotation + Math.PI / 2) % (Math.PI * 2);
         this.placementGhost.setRotation(this.placementMode.rotation);
-        this.placementBannerText.setText(`🎯 Placing: ${item.icon} ${item.name} (${item.cost} EC) — Rotation: ${Math.round(this.placementMode.rotation * 180 / Math.PI)}° | Press R to rotate`);
+        this.placementBannerText.setText(Strings.get('placingRotated', {
+            icon: item.icon,
+            name: item.name,
+            cost: this.getItemCost(item),
+            deg: Math.round(this.placementMode.rotation * 180 / Math.PI),
+            hint: this.getPlacementRotationHint(item)
+        }));
     }
 
     updatePlacementGhost(pointer) {
@@ -810,16 +1330,28 @@ class GameScene extends Phaser.Scene {
         this.placementGhost.y = worldY;
 
         const item = this.placementMode.item;
+        const itemCost = this.getItemCost(item);
         const validity = this.checkPlacementValidity(item, worldX, worldY);
         this.placementMode.valid = validity.valid;
 
         if (validity.valid) {
             this.placementGhost.setTint(0x22c55e); // Green
-            this.placementBannerText.setText(`🎯 ${item.icon} ${item.name} (${item.cost} EC) — ✓ Valid Location! Click to build${this.getPlacementRotationHint(item)}`);
+            this.placementBannerText.setText(Strings.get('placingValid', {
+                icon: item.icon,
+                name: item.name,
+                cost: itemCost,
+                hint: this.getPlacementRotationHint(item)
+            }));
             this.placementBannerText.setColor('#4ade80');
         } else {
             this.placementGhost.setTint(0xef4444); // Red
-            this.placementBannerText.setText(`🎯 ${item.icon} ${item.name} (${item.cost} EC) — ✗ ${validity.reason}${this.getPlacementRotationHint(item)}`);
+            this.placementBannerText.setText(Strings.get('placingInvalid', {
+                icon: item.icon,
+                name: item.name,
+                cost: itemCost,
+                reason: validity.reason,
+                hint: this.getPlacementRotationHint(item)
+            }));
             this.placementBannerText.setColor('#f87171');
         }
     }
@@ -827,22 +1359,37 @@ class GameScene extends Phaser.Scene {
     tryPlaceItem(pointer) {
         if (!this.placementMode || !this.placementMode.active) return;
         const item = this.placementMode.item;
+        if (this.is2026Preview()) {
+            this.showInfoPanel(Strings.get('previewLockedTitle'), Strings.get('previewLockedBody'), 'info');
+            this.cancelPlacementMode();
+            return;
+        }
         if (item.id === 'sapling' && !this.gameData.is2016) {
-            this.showInfoPanel('Trees Are 2016 Only', 'Return to 2016 to plant or relocate trees.', 'info');
+            this.showInfoPanel(Strings.get('trees2016OnlyTitle'), Strings.get('trees2016OnlyPlaceBody'), 'info');
+            this.cancelPlacementMode();
+            return;
+        }
+        if (item.id === 'busStop' && !this.gameData.is2016) {
+            this.showInfoPanel(Strings.get('busStop2016OnlyTitle'), Strings.get('busStop2016OnlyBody'), 'info');
             this.cancelPlacementMode();
             return;
         }
         const worldX = Math.round(pointer.worldX);
         const worldY = Math.round(pointer.worldY);
 
-        if (!this.gameData.is2016) {
-            this.showInfoPanel('Future Era Locked', 'Cannot plan in 2026. Use Time Machine to return to 2016!', 'info');
+        if (!this.isItemEligibleInEra(item)) {
+            this.showInfoPanel(Strings.get('futureLockedTitle'), Strings.get('futureLockedPlaceBody'), 'info');
             this.cancelPlacementMode();
             return;
         }
 
-        if (this.gameData.ec < item.cost) {
-            this.showInfoPanel('Insufficient EC', `You need ${item.cost} EC to build this.`, 'info');
+        const itemCost = this.getItemCost(item);
+        if (this.gameData.ec < itemCost) {
+            this.showInfoPanel(
+                Strings.get('insufficientEcShortTitle'),
+                Strings.get('insufficientEcShortBody', { cost: itemCost }),
+                'info'
+            );
             this.cancelPlacementMode();
             return;
         }
@@ -850,23 +1397,25 @@ class GameScene extends Phaser.Scene {
         const validity = this.checkPlacementValidity(item, worldX, worldY);
         if (!validity.valid) {
             this.cameras.main.shake(120, 0.003);
-            this.placementBannerText.setText(`❌ Cannot build here! ${validity.reason}`);
+            this.placementBannerText.setText(Strings.get('cannotBuildHere', { reason: validity.reason }));
             this.placementBannerText.setColor('#ef4444');
             return;
         }
 
         // Capture mission state before construction so completed objectives can
         // produce immediate, truthful feedback after the placement succeeds.
-        const missionKeys = ['meryemHelp', 'elifHelp', 'denizHelp', 'ayseHelp', 'hasanHelp', 'zeynepHelp'];
+        const missionKeys = (typeof TaskRegistry !== 'undefined')
+            ? Object.keys(TaskRegistry.missionMap)
+            : ['meryemHelp', 'elifHelp', 'denizHelp', 'ayseHelp', 'hasanHelp', 'zeynepHelp'];
         const progressBefore = Object.fromEntries(missionKeys.map(key => [
             key, this.buildMissionProgress(key).map(objective => objective.done)
         ]));
 
-        // Deduct EC
-        this.gameData.ec -= item.cost;
+        // Deduct EC (1x in 2016; 1.5x rounded up in 2026 Recovery Mode)
+        this.gameData.ec -= itemCost;
         this.hud.updateEC(this.gameData.ec);
         this.gameData.economyStats = this.gameData.economyStats || { spent: 0, builds: 0 };
-        this.gameData.economyStats.spent += item.cost;
+        this.gameData.economyStats.spent += itemCost;
         this.gameData.economyStats.builds += 1;
 
         // Instantiate the permanent sprite at the exact valid point selected by
@@ -874,7 +1423,9 @@ class GameScene extends Phaser.Scene {
         // of being snapped to the building's center.
         const placementX = worldX;
         const placementY = worldY;
-        const sprite = this.add.sprite(placementX, placementY, item.texture2016);
+        const eraBuilt = this.gameData.is2016 ? 2016 : 2026;
+        const spriteTex = (!this.gameData.is2016 && item.texture2026) ? item.texture2026 : item.texture2016;
+        const sprite = this.add.sprite(placementX, placementY, spriteTex);
         sprite.setRotation(this.placementMode.rotation || 0);
         const depth = item.allowedZone === 'road' ? 85 : (item.allowedZone === 'building' ? 120 : 180);
         sprite.setDepth(depth);
@@ -893,44 +1444,15 @@ class GameScene extends Phaser.Scene {
             x: placementX,
             y: placementY,
             rotation: this.placementMode.rotation || 0,
-            eraBuilt: 2016,
+            eraBuilt,
             sprite: sprite
         };
         this.placedItems.push(placedRecord);
         if (item.id === 'busStop') this.registerFunctionalBusStop(placedRecord);
 
-        // Update district stats
-        if (item.id === 'sapling') {
-            this.gameData.pastState.saplingsPlanted += 1;
-            this.gameData.futureState.matureTrees += 1;
-        } else if (item.id === 'busStop') {
-            this.gameData.pastState.busStopsAdded += 1;
-            this.gameData.futureState.busStops += 1;
-        } else if (item.id === 'bikeLane') {
-            this.gameData.pastState.bikeLanesAdded += 1;
-            this.gameData.futureState.bikeLanes = true;
-        } else if (item.id === 'fountain') {
-            // Fountain acts as a rain-absorbing green element (rain gardens)
-            this.gameData.pastState.rainGardensAdded += 1;
-            this.gameData.futureState.rainGardens += 1;
-        } else if (item.id === 'permeablePavement') {
-            this.gameData.pastState.permeablePavementsAdded += 1;
-            this.gameData.futureState.permeablePavements += 1;
-        } else if (item.id === 'rainCollector') {
-            this.gameData.pastState.rainCollectorsAdded += 1;
-            this.gameData.futureState.rainCollectors += 1;
-        } else if (item.id === 'waterSaving') {
-            this.gameData.pastState.waterSavingAdded += 1;
-            this.gameData.futureState.waterSaving += 1;
-        } else if (item.id === 'droughtGreen') {
-            this.gameData.pastState.droughtGreensAdded += 1;
-            this.gameData.futureState.droughtGreens += 1;
-        }
-
-        if (item.coolEffect) {
-            this.gameData.temperature = Math.max(26, this.gameData.temperature - (item.coolEffect * 0.2));
-            this.hud.updateTemperature(this.gameData.temperature, this.gameData.is2016);
-        }
+        // Sync era counters from active placed items and refresh live temperature
+        this.syncEraCountersFromPlacedItems();
+        this.updateLiveTemperature();
 
         // Keep the ghost attached to the cursor after a successful placement.
         // The same item remains selected until the player cancels or presses ESC.
@@ -938,7 +1460,7 @@ class GameScene extends Phaser.Scene {
             this.placementGhost.clearTint();
         }
 
-        const toast = this.add.text(worldX, worldY - 22, `+${item.name} (-${item.cost} EC)`, {
+        const toast = this.add.text(worldX, worldY - 22, Strings.get('placedToast', { name: item.name, cost: itemCost }), {
             fontSize: '12px',
             fontFamily: 'Arial',
             color: '#4ade80',
@@ -959,12 +1481,16 @@ class GameScene extends Phaser.Scene {
         // instance without reopening Urban Planning. The player can leave this
         // mode with Escape or the banner's Cancel button.
         this.placementMode.valid = false;
-        this.showPlanningFeedback(item, worldX, worldY, progressBefore);
-        this.refreshClimateDashboardIfVisible();
+        const autoCompletedMissions = this.checkAndCompleteMissions();
+        this.refreshClimateDashboard();
+        this.scienceCardSystem?.evaluateUnlocks();
+        this.showPlanningFeedback(item, worldX, worldY, progressBefore, autoCompletedMissions);
         if (this.eventsPanelVisible) this.refreshClimateEventsPanel();
+        this.notifyTutorialAction('itemPlaced');
+        this.saveGame(false);
     }
 
-    showPlanningFeedback(item, x, y, progressBefore = {}) {
+    showPlanningFeedback(item, x, y, progressBefore = {}, autoCompletedMissions = []) {
         const progress = this.characters
             .map(character => {
                 const key = character.storyData?.missionKey || `${character.type}Help`;
@@ -976,8 +1502,8 @@ class GameScene extends Phaser.Scene {
             .filter(entry => entry.newlyCompleted);
         const affected = progress.map(entry => entry.character.name).join(', ');
         const message = affected
-            ? `${item.name} completed an objective for: ${affected}.`
-            : `${item.name} is now part of the city's climate plan.`;
+            ? Strings.get('feedbackCompleted', { name: item.name, affected })
+            : Strings.get('feedbackAdded', { name: item.name });
         const toast = this.add.text(x, y - 45, `✓ ${message}`, {
             fontSize: '11px', fontFamily: 'Arial', color: '#bbf7d0',
             backgroundColor: '#14532d', padding: { x: 6, y: 4 },
@@ -991,7 +1517,9 @@ class GameScene extends Phaser.Scene {
         if (this.selectedCharacter) {
             this.showCharacterInfo(this.selectedCharacter);
         }
-        this.notify(`✓ ${message}`, affected ? 'success' : 'info');
+        if (!autoCompletedMissions || autoCompletedMissions.length === 0) {
+            this.notify(`✓ ${message}`, affected ? 'success' : 'info');
+        }
         if (this.climateDashboardVisible) this.refreshClimateDashboard();
         if (this.heatMapVisible) this.updateHeatMap();
     }
@@ -1003,6 +1531,8 @@ class GameScene extends Phaser.Scene {
     }
 
     cancelPlacementMode() {
+        this.ignorePlacementPointerUp = true;
+        this.placementDragStart = null;
         if (this.placementGhost) {
             this.placementGhost.destroy();
             this.placementGhost = null;
@@ -1011,29 +1541,34 @@ class GameScene extends Phaser.Scene {
             this.placementBanner.setVisible(false);
         }
         this.placementMode = null;
+        this.endgameSystem?.refresh2026ReadinessUI?.();
+        if (this.tutorialState?.active) this.updateTutorialHighlight();
     }
 
     getPlacementRadius(type) {
         switch (type) {
             case 'sapling':
-                return 18;
+                return 11;
             case 'shadeAwning':
-                return 22;
+                return 14;
             case 'bikeLane':
-                return 28;
-            case 'busStop':
-                return 34;
+                return 15;
+            case 'rainCollector':
+                return 15;
             case 'fountain':
             case 'permeablePavement':
-            case 'rainCollector':
+                return 16;
             case 'waterSaving':
+                return 17;
             case 'droughtGreen':
-                return 34;
+                return 18;
             case 'solarRoof':
             case 'greenRoof':
-                return 36;
+                return 19;
+            case 'busStop':
+                return 20;
             default:
-                return 30;
+                return 16;
         }
     }
 
@@ -1056,7 +1591,7 @@ class GameScene extends Phaser.Scene {
 
     checkPlacementValidity(item, worldX, worldY) {
         if (worldX < 100 || worldX > 2460 || worldY < 100 || worldY > 1360) {
-            return { valid: false, reason: 'Outside district development borders.' };
+            return { valid: false, reason: Strings.get('reasonOutsideBorder') };
         }
 
         // Check road intersections
@@ -1069,7 +1604,7 @@ class GameScene extends Phaser.Scene {
             });
         });
         if (inIntersection) {
-            return { valid: false, reason: 'Cannot build inside road intersections!' };
+            return { valid: false, reason: Strings.get('reasonIntersection') };
         }
 
         // Check road segments
@@ -1107,18 +1642,16 @@ class GameScene extends Phaser.Scene {
             (worldX >= 1460 && worldX <= 1780 && worldY >= 1120 && worldY <= 1320) // Cooling Center
         );
 
-        // Prevent genuine overlaps while allowing bicycle-lane segments to
-        // connect end-to-end on the same road. A connected segment is valid
-        // only when it is close to an existing lane, aligned with that lane's
-        // road, and not placed at the exact same point.
+        // Prevent overlapping/stacking within the active era only (2026 retrofits do not
+        // reserve coordinates in 2016; 2016 structures carry into 2026 and occupy their spots).
         const newRadius = this.getPlacementRadius(item.id);
-        const buffer = 8;
-        const hasOverlap = (this.placedItems || []).some(p => {
+        const activePlaced = this.getActiveEraPlacedItems();
+        const hasOverlap = activePlaced.some(p => {
             const dx = worldX - p.x;
             const dy = worldY - p.y;
             const dist = Math.hypot(dx, dy);
             const existingRadius = this.getPlacementRadius(p.type);
-            const overlaps = dist < (newRadius + existingRadius + buffer);
+            const overlaps = dist < (newRadius + existingRadius);
 
             if (!overlaps) return false;
             if (item.id !== 'bikeLane' || p.type !== 'bikeLane') return true;
@@ -1130,23 +1663,23 @@ class GameScene extends Phaser.Scene {
         });
 
         if (hasOverlap) {
-            return { valid: false, reason: 'Overlapping placement is not allowed.' };
+            return { valid: false, reason: Strings.get('reasonOverlap') };
         }
 
         // Validation by allowedZone
         if (item.allowedZone === 'sidewalk') {
             if (onSidewalk) return { valid: true };
-            return { valid: false, reason: 'Must be placed on a sidewalk beside the street.' };
+            return { valid: false, reason: Strings.get('reasonSidewalk') };
         }
 
         if (item.allowedZone === 'sidewalk_or_park') {
             if (onSidewalk || inPark) return { valid: true };
-            return { valid: false, reason: 'Must be placed on a sidewalk or inside a park.' };
+            return { valid: false, reason: Strings.get('reasonSidewalkOrPark') };
         }
 
         if (item.allowedZone === 'road') {
             if (onRoad && !inIntersection) return { valid: true };
-            return { valid: false, reason: 'Must be painted along a road lane.' };
+            return { valid: false, reason: Strings.get('reasonRoad') };
         }
 
         if (item.allowedZone === 'building') {
@@ -1155,32 +1688,39 @@ class GameScene extends Phaser.Scene {
                 return {
                     valid: true,
                     roofCenter,
-                    reason: 'Valid building rooftop.'
+                    reason: Strings.get('reasonBuildingValid')
                 };
             }
-            return { valid: false, reason: 'Must be installed on a building rooftop.' };
+            return { valid: false, reason: Strings.get('reasonBuilding') };
         }
 
         if (item.allowedZone === 'park') {
             if (inPark) return { valid: true };
-            return { valid: false, reason: 'Must be placed inside a green park or garden.' };
+            return { valid: false, reason: Strings.get('reasonPark') };
         }
 
         return { valid: true };
     }
 
     openTimeMachinePanel() {
-        const eraName = this.gameData.is2016 ? '2016 (Past)' : '2026 (Present)';
-        let text = `Current Era: ${eraName}\n`;
-        text += `Charges: ${this.gameData.tmCharges}/${this.gameData.maxTmCharges} (Cost: 1)\n\n`;
-        text += `Temporal Status:\n`;
-        text += `• Mature Trees (2026): ${this.gameData.futureState.matureTrees}\n`;
-        text += `• Bus Stops: ${this.gameData.futureState.busStops}\n`;
-        text += `• Parking Lots: ${this.gameData.futureState.parkingLots}`;
+        this.closeMapOverlayPanels();
+        const eraName = this.gameData.is2016 ? Strings.get('era2016') : Strings.get('era2026');
         const economy = this.gameData.economyStats || { spent: 0, builds: 0, missionRewards: 0 };
-        text += `\n\nEconomy Balance:\n• Current EC: ${this.gameData.ec}\n• Infrastructure built: ${economy.builds || 0}\n• EC spent: ${economy.spent || 0}\n• Mission rewards: ${economy.missionRewards || 0}`;
+        const text = Strings.get('tmBody', {
+            era: eraName,
+            charges: this.gameData.tmCharges,
+            max: this.gameData.maxTmCharges,
+            trees: this.gameData.futureState.matureTrees,
+            stops: this.gameData.futureState.busStops,
+            lots: this.gameData.futureState.parkingLots,
+            ec: this.gameData.ec,
+            builds: economy.builds || 0,
+            spent: economy.spent || 0,
+            rewards: economy.missionRewards || 0
+        });
 
-        this.showInfoPanel('Time Machine Portal', text, 'timeMachine');
+        this.showInfoPanel(Strings.get('tmTitle'), text, 'timeMachine', { kind: 'timeMachine' });
+        this.notifyTutorialAction('timeMachineOpened');
     }
 
     travelEra() {
@@ -1190,9 +1730,9 @@ class GameScene extends Phaser.Scene {
             : 1;
         if (this.gameData.tmCharges < requiredCharges) {
             const message = this.gameData.is2016
-                ? 'You need at least 2 charges to travel from 2016: one for this trip and one reserved for returning safely.'
-                : 'You have 0 charges left! Buy a charge pack to travel safely.';
-            this.showInfoPanel('Time Machine Locked', message, 'info');
+                ? Strings.get('tmLocked2016')
+                : Strings.get('tmLockedZero');
+            this.showInfoPanel(Strings.get('tmLockedTitle'), message, 'info');
             return;
         }
 
@@ -1200,40 +1740,85 @@ class GameScene extends Phaser.Scene {
             this.cancelPlacementMode();
         }
 
+        // Preserve departing era's exact fractional clock before switching eras.
+        this.ensureEraClocks();
+        this.flushActiveEraClockAccumulator();
+
         this.gameData.tmCharges -= 1;
         this.gameData.is2016 = !this.gameData.is2016;
 
+        if (!this.gameData.is2016) {
+            // First-ever entry to 2026 starts cleanly at Day 1, 08:00; revisits resume paused clock.
+            if (!this.gameData.eraClocks.future.visited) {
+                this.gameData.eraClocks.future = {
+                    day: 1, hour: 8, minute: 0, elapsedMinutes: 0, timeAccumulator: 0, visited: true
+                };
+            }
+        } else {
+            this.gameData.eraClocks.past.visited = true;
+        }
+
+        this.syncActiveEraClockToGameData();
+        this._lastClockTimestamp = performance.now();
+
         this.hud.updateTimeMachineCharges(this.gameData.tmCharges, this.gameData.maxTmCharges);
         this.hud.updateEra(this.gameData.is2016);
+        this.hud.updateClock(this.gameData.day, this.gameData.hour, this.gameData.minute);
 
         this.cameras.main.flash(400, 56, 189, 248);
         this.locations.forEach(loc => loc.updateEraVisual(this.gameData.is2016));
 
-        // 6. Temporal Persistence: Evolve placed objects (e.g. saplings mature into shade trees)
-        if (this.placedItems) {
-            this.placedItems.forEach(item => {
-                if (item.type === 'sapling' && item.sprite) {
-                    item.sprite.setTexture(this.gameData.is2016 ? item.item.texture2016 : item.item.texture2026);
-                }
-            });
-        }
+        // 6. Temporal Persistence & Era Isolation: show only active era structures and mature saplings in 2026
+        this.syncEraVisuals();
+        this.syncEraCountersFromPlacedItems();
 
         // If urban planning panel is open, refresh lock status
         if (this.urbanPlanningPanelVisible) {
             this.renderUrbanPlanningCards();
         }
 
-        const eraName = this.gameData.is2016 ? '2016 (Past)' : '2026 (Present)';
-        this.showInfoPanel('Time Travel Successful', `Arrived in ${eraName}.\nRemaining charges: ${this.gameData.tmCharges}/${this.gameData.maxTmCharges}`, 'info');
-        if (this.eventsPanelVisible) this.refreshClimateEventsPanel();
-        if (!this.gameData.is2016 && this.gameData.climateEvents.active) {
-            this.maybeAnnounceActiveClimateEvent();
+        const eraName = this.gameData.is2016 ? Strings.get('era2016') : Strings.get('era2026');
+        if (this.is2026Preview()) {
+            this.showInfoPanel(
+                Strings.get('previewEnteredTitle'),
+                Strings.get('previewEnteredBody', { charges: this.gameData.tmCharges, max: this.gameData.maxTmCharges }),
+                'info'
+            );
+        } else if (this.is2026Recovery()) {
+            this.showInfoPanel(
+                Strings.get('recoveryEnteredTitle'),
+                Strings.get('recoveryEnteredBody', { charges: this.gameData.tmCharges, max: this.gameData.maxTmCharges }),
+                'info'
+            );
+        } else {
+            this.showInfoPanel(
+                Strings.get('tmSuccessTitle'),
+                Strings.get('tmSuccessBody', { era: eraName, charges: this.gameData.tmCharges, max: this.gameData.maxTmCharges }),
+                'info'
+            );
         }
-        this.refreshClimateDashboardIfVisible();
+        if (this.eventsPanelVisible) this.refreshClimateEventsPanel();
+        this.updateLiveTemperature();
+        this.refreshClimateDashboard();
+        this.scienceCardSystem?.evaluateUnlocks({ traveledTo2026: !this.gameData.is2016 });
         this.updateEraFeedback();
+        this.checkEndgameConditions();
+        this.endgameSystem?.refresh2026ReadinessUI?.();
+        if (this.gameData.gameEnded && this.infoPanelBg?.visible) {
+            this.hideInfoPanel();
+        }
+        this.saveGame(false);
     }
 
     buyChargePack() {
+        if (this.gameData.tmCharges >= this.gameData.maxTmCharges) {
+            this.showInfoPanel(
+                Strings.get('tmBuyFullTitle'),
+                Strings.get('tmBuyFullBody', { max: this.gameData.maxTmCharges }),
+                'info'
+            );
+            return;
+        }
         if (this.gameData.ec >= this.gameData.chargePackCost) {
             const beforeCharges = this.gameData.tmCharges;
             this.gameData.ec -= this.gameData.chargePackCost;
@@ -1247,87 +1832,158 @@ class GameScene extends Phaser.Scene {
                 chargesAfter: this.gameData.tmCharges
             };
             this.hud.updateTimeMachineCharges(this.gameData.tmCharges, this.gameData.maxTmCharges);
-            this.showInfoPanel('Purchase Successful', 'Bought +4 Time Machine charges!', 'info');
+            this.showInfoPanel(Strings.get('tmBuySuccessTitle'), Strings.get('tmBuySuccessBody'), 'info');
+            this.saveGame(false);
         } else {
-            this.showInfoPanel('Not Enough EC', 'You need 40 EC to buy a charge pack.', 'info');
+            this.showInfoPanel(Strings.get('tmBuyFailTitle'), Strings.get('tmBuyFailBody', { cost: this.gameData.chargePackCost }), 'info');
         }
     }
 
     getMissionGuidance(missionKey) {
-        const guidance = {
-            meryemHelp: [
-                'Place a Bus Stop on a sidewalk within walking distance of Meryem\'s home.',
-                'Plant at least two saplings along her route to create shade.'
-            ],
-            elifHelp: [
-                'Plant a sapling near the school walking route.',
-                'Place a Shade Awning near the school for children walking on hot days.'
-            ],
-            denizHelp: [
-                'Paint at least two connected Bike Lane segments on suitable roads.',
-                'Extend the Bike Lane network to at least four connected segments.'
-            ],
-            ayseHelp: [
-                'Plant at least three saplings in Ayşe\'s neighborhood.',
-                'Install a Green Roof on a suitable building.',
-                'Add a Shade Awning or plant two more saplings to create a cooler public area.'
-            ],
-            hasanHelp: [
-                'Place a Cooling Fountain to act as a rain garden near Hasan\'s shop.',
-                'Add Permeable Pavement on a nearby road.',
-                'Place a Rainwater Collector near the affected commercial area.'
-            ],
-            zeynepHelp: [
-                'Place a Rainwater Collector near Zeynep\'s neighborhood.',
-                'Install Water-Saving Infrastructure on a suitable building.',
-                'Add Drought-Resistant Greens near the neighborhood.'
-            ]
-        };
-        return guidance[missionKey] || [];
+        if (typeof TaskRegistry !== 'undefined') {
+            return TaskRegistry.getTasksForMission(this, missionKey).map(task => task.tooltip);
+        }
+        return [];
     }
 
-    completeMission(missionKey) {
+    getMissionReward(missionKey) {
         const rewards = {
             meryemHelp: 35, denizHelp: 40, elifHelp: 45,
             ayseHelp: 50, hasanHelp: 40, zeynepHelp: 45
         };
-        const reward = rewards[missionKey];
+        return rewards[missionKey] || 0;
+    }
+
+    getMissionCharacterName(missionKey) {
+        const keyMap = {
+            meryemHelp: 'char_meryem_name',
+            elifHelp: 'char_elif_name',
+            denizHelp: 'char_deniz_name',
+            ayseHelp: 'char_ayse_name',
+            hasanHelp: 'char_hasan_name',
+            zeynepHelp: 'char_zeynep_name'
+        };
+        const match = (this.characters || []).find(
+            character => (character.storyData?.missionKey || `${character.type}Help`) === missionKey
+        );
+        if (match?.name) return match.name;
+        return keyMap[missionKey] ? Strings.get(keyMap[missionKey]) : missionKey;
+    }
+
+    canCompleteMissionInCurrentEra(progressLines = []) {
+        if (this.gameData?.is2016 !== false) return true;
+        return (progressLines || [])
+            .filter(task => !task.done)
+            .every(task => this.isItemEligibleInEra({ id: task.itemId }, false));
+    }
+
+    checkAndCompleteMissions() {
+        if (typeof TaskRegistry === 'undefined' || !this.gameData?.missions) return [];
+        const eraKey = this.getActiveEraKey();
+        const legacyUnclaimed = this._legacyUnclaimedByEra?.[eraKey];
+        const completed = [];
+
+        Object.keys(TaskRegistry.missionMap).forEach(missionKey => {
+            if (this.gameData.missions[missionKey]) return;
+            // Do not silently auto-claim pre-satisfied legacy missions on unrelated placements.
+            if (legacyUnclaimed && legacyUnclaimed.has(missionKey)) return;
+            const ok = this.completeMission(missionKey, {
+                silentModal: true,
+                isAuto: true,
+                skipSave: true
+            });
+            if (ok) {
+                completed.push({
+                    missionKey,
+                    name: this.getMissionCharacterName(missionKey),
+                    reward: this.getMissionReward(missionKey)
+                });
+            }
+        });
+
+        if (completed.length > 0) {
+            if (this.selectedCharacter) {
+                this.showCharacterInfo(this.selectedCharacter);
+            }
+            this.checkEndgameConditions();
+        }
+        return completed;
+    }
+
+    completeMission(missionKey, options = {}) {
+        const { silentModal = false, isAuto = false, skipSave = false } = options;
+        if (!this.gameData?.missions) return false;
+        const reward = this.getMissionReward(missionKey);
+        if (!reward) return false;
 
         if (this.gameData.missions[missionKey]) {
-            this.showInfoPanel('Mission Complete', 'Already completed.', 'info');
-            return;
+            if (!silentModal) {
+                this.showInfoPanel(Strings.get('missionCompleteTitle'), Strings.get('missionCompleteAlready'), 'info');
+            }
+            return false;
         }
 
-        // Verify the actual mission requirements before allowing completion.
+        // Verify the actual mission requirements via TaskRegistry against active-era infrastructure.
         const progress = this.buildMissionProgress(missionKey);
-        if (progress.length > 0 && !progress.every(p => p.done)) {
-            const remaining = progress.filter(p => !p.done).length;
-            const guidance = this.getMissionGuidance(missionKey)
-                .filter((step, index) => !progress[index]?.done)
-                .map(step => `• ${step}`)
-                .join('\n');
-            this.showInfoPanel(
-                'Mission Not Ready',
-                `${remaining} objective(s) still need attention.\n\n${guidance}\n\nBuild these improvements in 2016, then return here and check the mission again.`,
-                'info'
-            );
-            return;
+        if (!progress.length || !progress.every(p => p.done)) {
+            if (!silentModal) {
+                const remaining = progress.filter(p => !p.done).length;
+                const guidance = this.getMissionGuidance(missionKey)
+                    .filter((step, index) => !progress[index]?.done)
+                    .map(step => `• ${step}`)
+                    .join('\n');
+                this.showInfoPanel(
+                    Strings.get('missionNotReadyTitle'),
+                    Strings.get('missionNotReadyBody', { remaining, guidance }),
+                    'info'
+                );
+            }
+            return false;
         }
 
+        const activePlacedCount = this.getActiveEraPlacedItems().length;
         this.gameData.missions[missionKey] = true;
+        this._legacyUnclaimedByEra?.past?.delete(missionKey);
+        this._legacyUnclaimedByEra?.future?.delete(missionKey);
         this.gameData.climateMemory = this.gameData.climateMemory || {};
         this.gameData.climateMemory[missionKey] = {
             completedAt: Date.now(),
             era: this.gameData.is2016 ? 2016 : 2026,
-            infrastructureCount: this.placedItems.length
+            infrastructureCount: activePlacedCount
         };
         this.gameData.ec += reward;
         this.gameData.economyStats = this.gameData.economyStats || { spent: 0, builds: 0 };
         this.gameData.economyStats.missionRewards = (this.gameData.economyStats.missionRewards || 0) + reward;
-        this.hud.updateEC(this.gameData.ec);
-        this.showInfoPanel('Mission Accomplished!', `Reward: +${reward} Eco Credits (EC).\n\nThe resident's life has improved thanks to your planning.\n\nClimate memory updated: their dialogue and wellbeing now reflect this decision.`, 'info');
-        this.notify(`Mission complete: +${reward} EC reward.`, 'success');
-        this.refreshClimateDashboardIfVisible();
+        this.hud?.updateEC(this.gameData.ec);
+
+        const residentName = this.getMissionCharacterName(missionKey);
+        this.notify(Strings.get('missionAutoCompleteToast', { name: residentName, reward }), 'success', 3600);
+
+        if (!isAuto) {
+            const selectedKey = this.selectedCharacter
+                ? (this.selectedCharacter.storyData?.missionKey || `${this.selectedCharacter.type}Help`)
+                : null;
+            if (selectedKey === missionKey) {
+                this.showCharacterInfo(this.selectedCharacter);
+            } else if (!silentModal) {
+                this.showInfoPanel(
+                    Strings.get('missionAccomplishedTitle'),
+                    Strings.get('missionAccomplishedBody', { reward }),
+                    'info'
+                );
+            }
+        }
+
+        this.refreshClimateDashboard();
+        this.scienceCardSystem?.evaluateUnlocks();
+        if (this.eventsPanelVisible) this.refreshClimateEventsPanel();
+        if (!isAuto) {
+            this.checkEndgameConditions();
+        }
+        if (!skipSave) {
+            this.saveGame(false);
+        }
+        return true;
     }
 
     createRoadsAndCrosswalks() {
@@ -1375,21 +2031,23 @@ class GameScene extends Phaser.Scene {
         this.locations = [];
 
         const cityBlocks = [
-            { id: 1, name: 'Mediterranean Apartments Alpha', x: 500, y: 420, type: 'residential', description: 'Dense residential apartment complex. Meryem lives here.' },
-            { id: 2, name: 'Sunrise Central Park', x: 1060, y: 420, type: 'park', description: 'Lush greenery, trees, walking paths, and cooling zone.' },
-            { id: 3, name: 'Neighborhood School Campus', x: 1620, y: 420, type: 'school', description: 'District educational academy & shaded campus.' },
+            { id: 1, nameKey: 'loc_1_name', descKey: 'loc_1_desc', x: 500, y: 420, type: 'residential' },
+            { id: 2, nameKey: 'loc_2_name', descKey: 'loc_2_desc', x: 1060, y: 420, type: 'park' },
+            { id: 3, nameKey: 'loc_3_name', descKey: 'loc_3_desc', x: 1620, y: 420, type: 'school' },
 
-            { id: 4, name: 'Central District Parking Lot', x: 500, y: 820, type: 'parkingLot', description: 'Public parking ground with parked cars.' },
-            { id: 5, name: 'Metropolitan Hospital', x: 1060, y: 820, type: 'hospital', description: 'Central hospital and medical cooling refuge.' },
-            { id: 6, name: 'Apartment Blocks Beta', x: 1620, y: 820, type: 'residential', description: 'Multi-story apartment units. Elif lives here.' },
+            { id: 4, nameKey: 'loc_4_name', descKey: 'loc_4_desc', x: 500, y: 820, type: 'parkingLot' },
+            { id: 5, nameKey: 'loc_5_name', descKey: 'loc_5_desc', x: 1060, y: 820, type: 'hospital' },
+            { id: 6, nameKey: 'loc_6_name', descKey: 'loc_6_desc', x: 1620, y: 820, type: 'residential' },
 
-            { id: 7, name: 'Clean Energy Substation', x: 500, y: 1220, type: 'energyStation', description: 'District smart power grid station.' },
-            { id: 8, name: 'South Community Park', x: 1060, y: 1220, type: 'park', description: 'Open garden and shaded resting haven.' },
-            { id: 9, name: 'Cooling Center Haven', x: 1620, y: 1220, type: 'coolingCenter', description: 'Climate-controlled emergency cooling sanctuary.' }
+            { id: 7, nameKey: 'loc_7_name', descKey: 'loc_7_desc', x: 500, y: 1220, type: 'energyStation' },
+            { id: 8, nameKey: 'loc_8_name', descKey: 'loc_8_desc', x: 1060, y: 1220, type: 'park' },
+            { id: 9, nameKey: 'loc_9_name', descKey: 'loc_9_desc', x: 1620, y: 1220, type: 'coolingCenter' }
         ];
 
         cityBlocks.forEach(blk => {
-            const location = new Location(this, blk.id, blk.name, blk.x, blk.y, blk.type, blk.description);
+            const location = new Location(this, blk.id, Strings.get(blk.nameKey), blk.x, blk.y, blk.type, Strings.get(blk.descKey));
+            location.nameKey = blk.nameKey;
+            location.descKey = blk.descKey;
             location.create();
             this.locations.push(location);
         });
@@ -1398,14 +2056,16 @@ class GameScene extends Phaser.Scene {
     // 2. Bus Stops: Reduced number (4 stops serving the 9 blocks along sidewalks)
     createBusStops() {
         this.busStopsData = [
-            { id: 101, name: 'Bus Stop Alpha Promenade', x: 600, y: 268 },
-            { id: 102, name: 'Bus Stop Campus East', x: 1600, y: 268 },
-            { id: 103, name: 'Bus Stop Medical Plaza', x: 1040, y: 572 },
-            { id: 104, name: 'Bus Stop South Gardens', x: 1040, y: 1068 }
+            { id: 101, nameKey: 'loc_101_name', name: Strings.get('loc_101_name'), x: 600, y: 268 },
+            { id: 102, nameKey: 'loc_102_name', name: Strings.get('loc_102_name'), x: 1600, y: 268 },
+            { id: 103, nameKey: 'loc_103_name', name: Strings.get('loc_103_name'), x: 1040, y: 572 },
+            { id: 104, nameKey: 'loc_104_name', name: Strings.get('loc_104_name'), x: 1040, y: 1068 }
         ];
 
         this.busStopsData.forEach(stop => {
-            const loc = new Location(this, stop.id, stop.name, stop.x, stop.y, 'busStop', 'Public transit stop connecting district neighborhoods.');
+            const loc = new Location(this, stop.id, stop.name, stop.x, stop.y, 'busStop', Strings.get('loc_busStop_desc'));
+            loc.nameKey = stop.nameKey;
+            loc.descKey = 'loc_busStop_desc';
             loc.create();
             this.locations.push(loc);
 
@@ -1423,14 +2083,14 @@ class GameScene extends Phaser.Scene {
     createTransitBus() {
         // Designated route adhering strictly to right-hand traffic lanes connecting all stops
         this.busRoute = [
-            { x: 600, y: 240, stopId: 101, stopName: 'Alpha Promenade' },
-            { x: 1600, y: 240, stopId: 102, stopName: 'Campus East' },
+            { x: 600, y: 240, stopId: 101, stopNameKey: 'loc_101_name', stopName: Strings.get('loc_101_name') },
+            { x: 1600, y: 240, stopId: 102, stopNameKey: 'loc_102_name', stopName: Strings.get('loc_102_name') },
             { x: 1880, y: 240 },
             { x: 1880, y: 600 },
-            { x: 1040, y: 600, stopId: 103, stopName: 'Medical Plaza' },
+            { x: 1040, y: 600, stopId: 103, stopNameKey: 'loc_103_name', stopName: Strings.get('loc_103_name') },
             { x: 760, y: 600 },
             { x: 760, y: 1040 },
-            { x: 1040, y: 1040, stopId: 104, stopName: 'South Gardens' },
+            { x: 1040, y: 1040, stopId: 104, stopNameKey: 'loc_104_name', stopName: Strings.get('loc_104_name') },
             { x: 1920, y: 1040 },
             { x: 1920, y: 200 },
             { x: 240, y: 200 },
@@ -1442,7 +2102,7 @@ class GameScene extends Phaser.Scene {
         sprite.setDepth(240);
         sprite.setAngle(0);
 
-        const statusText = this.add.text(startWp.x, startWp.y - 22, '🚌 Line 42', {
+        const statusText = this.add.text(startWp.x, startWp.y - 22, Strings.get('busLineLabel'), {
             fontSize: '11px',
             fontFamily: 'Arial',
             color: '#38bdf8',
@@ -1469,7 +2129,9 @@ class GameScene extends Phaser.Scene {
     handleBusArrivalAtStop(bus, waypoint) {
         bus.state = 'boarding';
         bus.stopTimer = 3.0; // Dwell time at stop
-        bus.statusText.setText(`🚏 Boarding [${waypoint.stopName}]`);
+        bus.currentStopNameKey = waypoint.stopNameKey || null;
+        const stopName = waypoint.stopNameKey ? Strings.get(waypoint.stopNameKey) : waypoint.stopName;
+        bus.statusText.setText(Strings.get('busBoarding', { stopName }));
         bus.statusText.setColor('#facc15');
 
         // Find the bus stop
@@ -1528,7 +2190,7 @@ class GameScene extends Phaser.Scene {
             delay: 15000,
             loop: true,
             callback: () => {
-                if (!this.busStopsData) return;
+                if (this.gameData?.gameEnded || !this.busStopsData) return;
                 const emptyStop = this.busStopsData.find(s => !s.waitingPassengers || s.waitingPassengers.length === 0);
                 if (emptyStop) {
                     const ped = this.add.sprite(emptyStop.x + Phaser.Math.Between(-14, 14), emptyStop.y, 'ped_general');
@@ -1623,123 +2285,100 @@ class GameScene extends Phaser.Scene {
         }
     }
 
+    getLocalizedCharacterStory(type) {
+        const meta = {
+            meryem: { missionKey: 'meryemHelp' },
+            elif: { missionKey: 'elifHelp' },
+            deniz: { missionKey: 'denizHelp' },
+            ayse: { missionKey: 'ayseHelp', humanIcon: '👤' },
+            hasan: { missionKey: 'hasanHelp', humanIcon: '👤' },
+            zeynep: { missionKey: 'zeynepHelp', humanIcon: '👤' }
+        }[type] || { missionKey: `${type}Help` };
+
+        const objectives = (typeof TaskRegistry !== 'undefined')
+            ? TaskRegistry.getTasksForMission(this, meta.missionKey).map(task => task.title)
+            : [];
+        return {
+            name: Strings.get(`char_${type}_name`),
+            intro: Strings.get(`char_${type}_intro`),
+            story: Strings.get(`char_${type}_story`),
+            problem2026: Strings.get(`char_${type}_problem`),
+            cause: Strings.get(`char_${type}_cause`),
+            objectives,
+            outcome: Strings.get(`char_${type}_outcome`),
+            improvedDialogue: Strings.get(`char_${type}_improved`),
+            missionKey: meta.missionKey,
+            humanIcon: meta.humanIcon
+        };
+    }
+
     createCharacters() {
         this.characters = [];
-        const characters = [
-            {
-                id: 1, name: 'Meryem Nine', x: 440, y: 380, type: 'meryem',
-                intro: 'A retired elderly woman living in Mediterranean Apartments Alpha.',
-                story: 'Meryem needs to visit the hospital regularly for her health. Her home is far from the nearest bus stop.',
-                problem2026: 'I still have to wait for my daughter whenever I need to go to the hospital. Walking to the bus stop in this heat is exhausting.',
-                cause: 'There is no nearby public transportation, and walking routes lack shade.',
-                objectives: ['Place a bus stop near her home (sidewalk)', 'Add shade trees along the walking route'],
-                outcome: 'Meryem can reach the hospital independently without relying on her daughter.',
-                missionKey: 'meryemHelp'
-            },
-            {
-                id: 2, name: 'Elif', x: 1600, y: 840, type: 'elif',
-                intro: 'A mother whose child walks to the Neighborhood School Campus every day.',
-                story: 'In 2026, the school route has very little shade. Walking on hot days is uncomfortable and unsafe for children.',
-                problem2026: 'On hot days, the walk to school is still exhausting. There is no shade anywhere.',
-                cause: 'The walking route to school lacks trees and shade structures.',
-                objectives: ['Plant trees along the school route in 2016', 'Add shade awnings on sidewalks near the school'],
-                outcome: 'The school route becomes shaded and comfortable for children.',
-                missionKey: 'elifHelp'
-            },
-            {
-                id: 3, name: 'Deniz', x: 1060, y: 480, type: 'deniz',
-                intro: 'A delivery worker who wants to use a bicycle for short-distance deliveries.',
-                story: 'In 2026, traffic is heavy and short journeys require cars. Deniz cannot safely travel by bicycle.',
-                problem2026: 'I still have to share the road with cars. It is not safe enough for cycling.',
-                cause: 'Bicycle infrastructure is missing across the district.',
-                objectives: ['Paint bicycle lanes along suitable roads', 'Improve connections between key destinations'],
-                outcome: 'Deniz delivers safely by bicycle, reducing the city\'s carbon footprint.',
-                missionKey: 'denizHelp'
-            },
-            {
-                id: 4, name: 'Ayşe', x: 1060, y: 420, type: 'ayse',
-                humanIcon: '👤',
-                intro: 'A resident of a densely built neighborhood with very little greenery.',
-                story: 'Concrete and asphalt absorb heat, making her neighborhood uncomfortable, especially during summer nights.',
-                problem2026: 'Our neighborhood is still a concrete oven. There is nowhere pleasant outside.',
-                cause: 'Lack of green spaces, trees, and green roofs in the built-up area.',
-                objectives: ['Plant trees in the neighborhood', 'Add green roofs to suitable buildings', 'Create shaded public spaces'],
-                outcome: 'The neighborhood becomes cooler with more green coverage.',
-                missionKey: 'ayseHelp'
-            },
-            {
-                id: 5, name: 'Hasan', x: 500, y: 820, type: 'hasan',
-                humanIcon: '👤',
-                intro: 'A shop owner in a neighborhood that floods during heavy rainfall.',
-                story: 'Streets have insufficient permeable surfaces and poor rainwater management.',
-                problem2026: 'Heavy rain still makes me worry about losing everything in my shop.',
-                cause: 'Insufficient drainage and permeable surfaces in the commercial area.',
-                objectives: ['Create rain gardens', 'Introduce permeable pavement', 'Add rainwater collection infrastructure'],
-                outcome: 'Flood risk is reduced and Hasan\'s shop is protected.',
-                missionKey: 'hasanHelp'
-            },
-            {
-                id: 6, name: 'Zeynep', x: 500, y: 1220, type: 'zeynep',
-                humanIcon: '👤',
-                intro: 'A resident affected by water shortages during dry periods.',
-                story: 'Water is wasted and the neighborhood lacks rainwater collection infrastructure.',
-                problem2026: 'We are still not prepared for dry periods. Water is scarce.',
-                cause: 'Insufficient rainwater harvesting and water-saving infrastructure.',
-                objectives: [
-                    'Add rainwater harvesting systems',
-                    'Introduce water-saving infrastructure',
-                    'Introduce drought-resistant green spaces'
-                ],
-                outcome: 'Water security improves and the neighborhood becomes drought-resilient.',
-                missionKey: 'zeynepHelp'
-            }
+        const baseCharacters = [
+            { id: 1, x: 440, y: 380, type: 'meryem' },
+            { id: 2, x: 1600, y: 840, type: 'elif' },
+            { id: 3, x: 1415, y: 572, type: 'deniz' },
+            { id: 4, x: 1710, y: 765, type: 'ayse' },
+            { id: 5, x: 500, y: 672, type: 'hasan' },
+            { id: 6, x: 500, y: 1074, type: 'zeynep' }
         ];
 
-        characters.forEach(chr => {
-            const description = chr.intro;
-            const character = new Character(this, chr.id, chr.name, chr.x, chr.y, chr.type, description, chr);
+        baseCharacters.forEach(chr => {
+            const story = this.getLocalizedCharacterStory(chr.type);
+            const character = new Character(this, chr.id, story.name, chr.x, chr.y, chr.type, story.intro, story);
             character.create();
             this.characters.push(character);
         });
     }
 
     createInfoPanel() {
-        this.panelX = 180;
-        this.panelY = 590;
+        this.panelX = 196;
+        this.panelY = 576;
 
-        this.infoPanelBg = this.add.rectangle(this.panelX, this.panelY, 340, 220, 0x0f172a, 0.95);
+        this.infoPanelBg = this.add.rectangle(this.panelX, this.panelY, 372, 264, 0x0f172a, 0.96);
         this.infoPanelBg.setOrigin(0.5);
         this.infoPanelBg.setScrollFactor(0);
         this.infoPanelBg.ignoreCull = true;
         this.infoPanelBg.setDepth(10000);
+        this.infoPanelBg.setInteractive();
+        this.infoPanelBg.on('pointerdown', pointer => {
+            pointer?.event?.stopPropagation();
+            this.ignorePlacementPointerUp = true;
+        });
 
-        this.infoPanelBorder = this.add.rectangle(this.panelX, this.panelY, 344, 224, 0x38bdf8, 1);
+        this.infoPanelBorder = this.add.rectangle(this.panelX, this.panelY, 376, 268, 0x38bdf8, 1);
         this.infoPanelBorder.setOrigin(0.5);
         this.infoPanelBorder.setScrollFactor(0);
         this.infoPanelBorder.ignoreCull = true;
         // The border is a larger rectangle behind the dark panel, not a fill above it.
         this.infoPanelBorder.setDepth(9999);
 
-        this.infoTitle = this.add.text(this.panelX - 150, this.panelY - 95, '', {
-            fontSize: '19px',
+        this.infoTitle = this.add.text(this.panelX - 168, this.panelY - 118, '', {
+            fontSize: '16px',
             fontFamily: 'Arial',
             color: '#7dd3fc',
-            fontStyle: 'bold'
+            fontStyle: 'bold',
+            wordWrap: { width: 294 }
         });
         this.infoTitle.setScrollFactor(0);
         this.infoTitle.ignoreCull = true;
         this.infoTitle.setDepth(10002);
 
-        this.infoMaskWidth = 310;
-        this.infoMaskHeight = 120;
+        this.infoMaskWidth = 304;
+        this.infoMaskHeight = 148;
+        this.infoBodyTop = this.panelY - 72;
 
-        this.infoBodyContainer = this.add.container(this.panelX - 150, this.panelY - 65);
+        this.infoBodyContainer = this.add.container(this.panelX - 168, this.infoBodyTop);
         this.infoBodyContainer.setDepth(10002);
         this.infoBodyContainer.setScrollFactor(0);
         this.infoBodyContainer.ignoreCull = true;
 
+        this.infoScrollInner = this.add.container(0, 0);
+        this.infoScrollInner.setScrollFactor(0);
+        this.infoScrollInner.ignoreCull = true;
+
         this.infoBody = this.add.text(0, 0, '', {
-            fontSize: '14px',
+            fontSize: '13px',
             fontFamily: 'Arial',
             color: '#f1f5f9',
             lineSpacing: 4,
@@ -1748,10 +2387,30 @@ class GameScene extends Phaser.Scene {
         this.infoBody.setScrollFactor(0);
         this.infoBody.ignoreCull = true;
         this.infoBody.setDepth(10003);
-        this.infoBodyContainer.add(this.infoBody);
+
+        this.infoTasksContainer = this.add.container(0, 0);
+        this.infoTasksContainer.setScrollFactor(0);
+        this.infoTasksContainer.ignoreCull = true;
+
+        this.infoFooterText = this.add.text(0, 0, '', {
+            fontSize: '13px',
+            fontFamily: 'Arial',
+            color: '#f1f5f9',
+            lineSpacing: 4,
+            wordWrap: { width: this.infoMaskWidth }
+        });
+        this.infoFooterText.setScrollFactor(0);
+        this.infoFooterText.ignoreCull = true;
+        this.infoFooterText.setVisible(false);
+
+        this._infoTaskIconEntries = [];
+        this._infoContentHeight = 0;
+
+        this.infoScrollInner.add([this.infoBody, this.infoTasksContainer, this.infoFooterText]);
+        this.infoBodyContainer.add(this.infoScrollInner);
 
         // Mask (clipping) so text stays inside a scrollable viewport
-        const maskGfx = this.make.graphics({ x: this.panelX - 150, y: this.panelY - 65, add: false });
+        const maskGfx = this.make.graphics({ x: this.panelX - 168, y: this.infoBodyTop, add: false });
         maskGfx.setScrollFactor(0);
         maskGfx.ignoreCull = true;
         maskGfx.fillStyle(0xffffff, 1);
@@ -1761,238 +2420,210 @@ class GameScene extends Phaser.Scene {
         this.infoBodyContainer.setMask(infoGeometryMask);
         this.infoBodyContainer.ignoreCull = true;
 
-        // Scroll state/buttons
+        // Scroll state, compact draggable track/thumb, and step buttons
         this.infoScrollOffset = 0;
         this.infoScrollMax = 0;
+        this._infoScrollTrackTop = this.infoBodyTop + 26;
+        this._infoScrollTrackH = this.infoMaskHeight - 52;
+        const scrollX = this.panelX + 158;
 
-        this.infoScrollUpBtn = this.add.text(this.panelX + 120, this.panelY - 35, '▲', {
-            fontSize: '14px',
+        this.infoScrollTrack = this.add.rectangle(scrollX, this._infoScrollTrackTop + this._infoScrollTrackH / 2, 8, this._infoScrollTrackH, 0x1e293b, 1);
+        this.infoScrollTrack.setScrollFactor(0);
+        this.infoScrollTrack.ignoreCull = true;
+        this.infoScrollTrack.setDepth(10004);
+        this.infoScrollTrack.setInteractive({ useHandCursor: true });
+        this.infoScrollTrack.on('pointerdown', (pointer) => {
+            pointer?.event?.stopPropagation();
+            if (this.infoScrollMax <= 0) return;
+            const ratio = Phaser.Math.Clamp((pointer.y - this._infoScrollTrackTop) / this._infoScrollTrackH, 0, 1);
+            this.scrollInfo(Math.round(ratio * this.infoScrollMax) - this.infoScrollOffset);
+        });
+        this.infoScrollTrack.setVisible(false);
+
+        this.infoScrollThumb = this.add.rectangle(scrollX, this._infoScrollTrackTop + 16, 8, 28, 0x38bdf8, 1);
+        this.infoScrollThumb.setScrollFactor(0);
+        this.infoScrollThumb.ignoreCull = true;
+        this.infoScrollThumb.setDepth(10005);
+        this.infoScrollThumb.setInteractive({ useHandCursor: true, draggable: true });
+        this.input.setDraggable(this.infoScrollThumb);
+        this.infoScrollThumb.on('pointerover', () => this.infoScrollThumb.setFillStyle(0x7dd3fc));
+        this.infoScrollThumb.on('pointerout', () => this.infoScrollThumb.setFillStyle(0x38bdf8));
+        this.infoScrollThumb.on('pointerdown', pointer => pointer?.event?.stopPropagation());
+        this.infoScrollThumb.on('drag', (pointer, dragX, dragY) => {
+            if (this.infoScrollMax <= 0) return;
+            const thumbH = this.infoScrollThumb.height || 28;
+            const minC = this._infoScrollTrackTop + thumbH / 2;
+            const maxC = this._infoScrollTrackTop + this._infoScrollTrackH - thumbH / 2;
+            const clampedY = Phaser.Math.Clamp(dragY, minC, maxC);
+            const span = Math.max(1, maxC - minC);
+            const targetOffset = Math.round(((clampedY - minC) / span) * this.infoScrollMax);
+            this.scrollInfo(targetOffset - this.infoScrollOffset);
+        });
+        this.infoScrollThumb.setVisible(false);
+
+        this.infoScrollUpBtn = this.add.text(scrollX, this.infoBodyTop + 10, '▲', {
+            fontSize: '12px',
             fontFamily: 'Arial',
             color: '#38bdf8',
             backgroundColor: '#1e293b',
-            padding: { x: 6, y: 3 }
-        });
+            padding: { x: 5, y: 2 }
+        }).setOrigin(0.5);
         this.infoScrollUpBtn.setScrollFactor(0);
         this.infoScrollUpBtn.setDepth(10004);
         this.infoScrollUpBtn.setInteractive({ useHandCursor: true });
-        this.infoScrollUpBtn.on('pointerdown', () => this.scrollInfo(-40));
+        this.infoScrollUpBtn.on('pointerdown', pointer => {
+            pointer?.event?.stopPropagation();
+            this.scrollInfo(-40);
+        });
         this.infoScrollUpBtn.setVisible(false);
 
-        this.infoScrollDownBtn = this.add.text(this.panelX + 120, this.panelY + 45, '▼', {
-            fontSize: '14px',
+        this.infoScrollDownBtn = this.add.text(scrollX, this.infoBodyTop + this.infoMaskHeight - 10, '▼', {
+            fontSize: '12px',
             fontFamily: 'Arial',
             color: '#38bdf8',
             backgroundColor: '#1e293b',
-            padding: { x: 6, y: 3 }
-        });
+            padding: { x: 5, y: 2 }
+        }).setOrigin(0.5);
         this.infoScrollDownBtn.setScrollFactor(0);
         this.infoScrollDownBtn.setDepth(10004);
         this.infoScrollDownBtn.setInteractive({ useHandCursor: true });
-        this.infoScrollDownBtn.on('pointerdown', () => this.scrollInfo(40));
+        this.infoScrollDownBtn.on('pointerdown', pointer => {
+            pointer?.event?.stopPropagation();
+            this.scrollInfo(40);
+        });
         this.infoScrollDownBtn.setVisible(false);
 
-        this.actionBtn1 = this.createActionButton(this.panelX - 150, this.panelY + 65, '🚀 Travel Era', '#38bdf8', () => this.travelEra());
-        this.actionBtn2 = this.createActionButton(this.panelX - 25, this.panelY + 65, '🪙 Buy Charges', '#facc15', () => this.buyChargePack());
-        this.actionBtnMission = this.createActionButton(this.panelX - 130, this.panelY + 65, '🤝 Complete Mission', '#a855f7', () => this.completeMission('meryemHelp'));
+        this.actionBtn1 = this.createActionButton(this.panelX - 168, this.panelY + 92, Strings.get('tmBtnTravel'), '#38bdf8', () => this.travelEra());
+        this.actionBtn2 = this.createActionButton(this.panelX - 24, this.panelY + 92, Strings.get('tmBtnBuy'), '#facc15', () => this.buyChargePack());
+        this.actionBtnMission = this.createActionButton(this.panelX - 168, this.panelY + 92, Strings.get('missionBtnCheck'), '#a855f7', () => this.completeMission('meryemHelp'));
 
-        this.closeBtn = this.add.text(this.panelX + 130, this.panelY - 100, '✕', {
-            fontSize: '16px',
+        this.closeBtn = this.add.text(this.panelX + 168, this.panelY - 120, '✕', {
+            fontSize: '15px',
             fontFamily: 'Arial',
             color: '#f43f5e',
             backgroundColor: '#1e293b',
             padding: { x: 6, y: 2 }
-        });
+        }).setOrigin(1, 0);
         this.closeBtn.setScrollFactor(0);
         this.closeBtn.setDepth(10004);
         this.closeBtn.setInteractive({ useHandCursor: true });
-        this.closeBtn.on('pointerdown', () => this.hideInfoPanel());
+        this.closeBtn.on('pointerover', () => this.closeBtn.setStyle({ backgroundColor: '#334155', color: '#fda4af' }));
+        this.closeBtn.on('pointerout', () => this.closeBtn.setStyle({ backgroundColor: '#1e293b', color: '#f43f5e' }));
+        this.closeBtn.on('pointerdown', pointer => {
+            pointer?.event?.stopPropagation();
+            this.hideInfoPanel();
+        });
     }
 
     // 6. Climate Dashboard (Phase 4)
     createClimateDashboard() {
-        const camW = this.cameras.main.width;
-        const camH = this.cameras.main.height;
+        this.climateSystem.createDashboard();
+    }
 
-        // Compact top-right panel, overlaying the map
-        const panelW = Math.min(520, camW - 20);
-        // Keep the six rows readable while leaving a reliable close target.
-        const panelH = Math.min(520, camH - 90);
-        const x = Math.max(10, camW - panelW - 10);
-        const y = 78;
+    createTaskTooltip() {
+        this.taskTooltip = this.add.container(0, 0);
+        this.taskTooltip.setScrollFactor(0);
+        this.taskTooltip.setDepth(20050);
+        this.taskTooltip.ignoreCull = true;
+        this.taskTooltip.setVisible(false);
 
-        this.climatePanel = this.add.container(x, y);
-        this.climatePanel.setScrollFactor(0);
-        this.climatePanel.setDepth(2700);
-        this.climatePanel.setScrollFactor(0);
-        this.climatePanel.ignoreCull = true;
-        this.climatePanel.setVisible(false);
-        this.climatePanel.setActive(false);
-
-        const bg = this.add.rectangle(panelW / 2, panelH / 2, panelW, panelH, 0x0f172a, 0.96);
-        bg.setDepth(1);
-        bg.setScrollFactor(0);
-        bg.ignoreCull = true;
-        bg.setInteractive();
-        bg.on('pointerdown', (pointer) => {
-            if (pointer && pointer.event) pointer.event.stopPropagation();
-        });
-
-        const border = this.add.rectangle(panelW / 2, panelH / 2, panelW + 4, panelH + 4, 0x38bdf8, 1);
-        border.setDepth(-1);
-
-        const title = this.add.text(panelW / 2, 10, '📊 Climate Dashboard', {
-            fontSize: '16px',
-            fontFamily: 'Arial',
-            color: '#7dd3fc',
-            fontStyle: 'bold'
-        }).setOrigin(0.5, 0);
-
-        const close = this.add.text(panelW - 18, 8, '✕ Close', {
-            fontSize: '14px',
-            fontFamily: 'Arial',
-            color: '#f43f5e',
-            backgroundColor: '#1e293b',
-            padding: { x: 4, y: 1 }
-        }).setOrigin(1, 0);
-        close.setDepth(30);
-        close.setInteractive({ useHandCursor: true });
-        close.on('pointerdown', (pointer) => {
-            if (pointer && pointer.event) pointer.event.stopPropagation();
-            this.toggleClimateDashboard(false);
-        });
-
-        this.heatMapButton = this.add.text(panelW - 112, 31, 'Heat Map: Off', {
+        this.taskTooltipBg = this.add.rectangle(0, 0, 260, 56, 0x020617, 0.97).setOrigin(0, 0);
+        this.taskTooltipBg.setStrokeStyle(1.5, 0x38bdf8);
+        this.taskTooltipText = this.add.text(10, 8, '', {
             fontSize: '11px',
             fontFamily: 'Arial',
-            color: '#0f172a',
-            backgroundColor: '#64748b',
-            padding: { x: 6, y: 4 }
-        }).setOrigin(1, 0);
-        this.heatMapButton.setDepth(30);
-        this.heatMapButton.setInteractive({ useHandCursor: true });
-        this.heatMapButton.on('pointerdown', (pointer) => {
-            if (pointer && pointer.event) pointer.event.stopPropagation();
-            this.toggleHeatMap();
-        });
-
-        // Disclaimer / era line (kept short)
-        this.climateEraText = this.add.text(14, 30, '', {
-            fontSize: '10px',
-            fontFamily: 'Arial',
-            color: '#94a3b8'
+            color: '#e2e8f0',
+            lineSpacing: 3,
+            wordWrap: { width: 244 }
         }).setOrigin(0, 0);
 
-        this.heatMapLegend = this.add.text(14, panelH - 24,
-            'Heat risk:  🟩 low   🟨 moderate   🟧 high   🟥 critical', {
-                fontSize: '10px',
-                fontFamily: 'Arial',
-                color: '#cbd5e1'
-            }).setOrigin(0, 0.5);
-        this.heatMapLegend.setVisible(false);
-
-        this.climateCompareText = this.add.text(14, panelH - 43, '', {
-            fontSize: '9px', fontFamily: 'Arial', color: '#94a3b8'
+        [this.taskTooltipBg, this.taskTooltipText].forEach(el => {
+            el.setScrollFactor(0);
+            el.ignoreCull = true;
         });
-        this.climateCompareText.setVisible(false);
+        this.taskTooltip.add([this.taskTooltipBg, this.taskTooltipText]);
+    }
 
-        this.climatePanel.add([
-            border, bg, title, close, this.heatMapButton,
-            this.climateEraText, this.heatMapLegend, this.climateCompareText
-        ]);
-        [border, title, close, this.heatMapButton, this.climateEraText, this.heatMapLegend, this.climateCompareText].forEach(element => {
-            element.setScrollFactor(0);
-            element.ignoreCull = true;
-        });
-        // Child input objects are explicitly fixed and ordered above the backdrop.
-        close.setDepth(30);
-        this.heatMapButton.setDepth(30);
+    showTaskTooltip(text, screenX, screenY) {
+        if (!this.taskTooltip || !text) return;
+        this.taskTooltipText.setText(String(text));
+        const boxW = Math.min(276, Math.max(170, Math.ceil(this.taskTooltipText.width) + 20));
+        const boxH = Math.max(36, Math.ceil(this.taskTooltipText.height) + 16);
+        this.taskTooltipBg.setSize(boxW, boxH);
 
-        const indicators = [
-            { id: 'urbanHeat', label: 'Urban Heat Risk', higherIsBetter: false },
-            { id: 'waterSecurity', label: 'Water Security', higherIsBetter: true },
-            { id: 'cleanEnergy', label: 'Clean Energy', higherIsBetter: true },
-            { id: 'carbonFootprint', label: 'Carbon Footprint', higherIsBetter: false },
-            { id: 'climateEquity', label: 'Climate Equity', higherIsBetter: true },
-            { id: 'wellbeing', label: 'Resident Wellbeing', higherIsBetter: true }
-        ];
+        const camW = this.cameras?.main?.width || 1280;
+        const camH = this.cameras?.main?.height || 720;
 
-        const pad = 14;
-        const rowTop = 42;
-        const rowH = Math.floor((panelH - rowTop - 8) / indicators.length);
-        const barW = panelW - pad * 2;
-        const barH = 8;
+        let x = (screenX + 16 + boxW <= camW - 8) ? (screenX + 16) : (screenX - boxW - 14);
+        x = Phaser.Math.Clamp(x, 8, Math.max(8, camW - boxW - 8));
 
-        this.climateIndicatorRows = {};
+        let y = screenY - boxH - 12;
+        if (y < 72 || screenY < 100) {
+            y = screenY + 14;
+        }
+        y = Phaser.Math.Clamp(y, 8, Math.max(8, camH - boxH - 8));
 
-        indicators.forEach((ind, idx) => {
-            const rowY = rowTop + idx * rowH;
+        this.taskTooltip.setPosition(Math.round(x), Math.round(y));
+        this.taskTooltip.setVisible(true);
+    }
 
-            const label = this.add.text(pad, rowY, ind.label, {
-                fontSize: '12px',
-                fontFamily: 'Arial',
-                color: '#f1f5f9',
-                fontStyle: 'bold'
-            }).setOrigin(0, 0);
+    hideTaskTooltip() {
+        if (this.taskTooltip) {
+            this.taskTooltip.setVisible(false);
+        }
+    }
 
-            const scoreText = this.add.text(pad + barW, rowY, '0', {
-                fontSize: '10px',
-                fontFamily: 'Arial',
-                color: '#f8fafc',
-                fontStyle: 'bold'
-            }).setOrigin(1, 0);
+    createTaskInfoIcon(x, y, tooltipText, getScreenPos) {
+        const bg = this.add.circle(x, y, 9, 0x1e293b, 0.96);
+        bg.setStrokeStyle(1, 0x38bdf8);
+        const label = this.add.text(x, y, 'i', {
+            fontSize: '11px',
+            fontFamily: 'Georgia',
+            fontStyle: 'bold italic',
+            color: '#7dd3fc'
+        }).setOrigin(0.5);
 
-            const barBg = this.add.rectangle(pad + barW / 2, rowY + 16, barW, barH, 0x334155, 1);
-            barBg.setStrokeStyle(1, 0x0f172a);
-
-            const fill = this.add.rectangle(pad, rowY + 16, 0, barH, 0x22c55e, 1);
-            fill.setOrigin(0, 0.5);
-
-            const status = this.add.text(pad, rowY + 28, '', {
-                fontSize: '10px',
-                fontFamily: 'Arial',
-                color: '#cbd5e1',
-                wordWrap: { width: barW }
-            }).setOrigin(0, 0);
-
-            // Indicator rows are display-only. Only the dashboard backdrop and
-            // explicit controls (Close / Heat Map) should participate in hit testing.
-            [label, scoreText, barBg, fill, status].forEach(element => {
-                element.setScrollFactor(0);
-                element.ignoreCull = true;
-            });
-            label.setDepth(5);
-            scoreText.setDepth(5);
-
-            this.climatePanel.add([label, scoreText, barBg, fill, status]);
-
-            this.climateIndicatorRows[ind.id] = {
-                label,
-                scoreText,
-                barBg,
-                fill,
-                status,
-                higherIsBetter: ind.higherIsBetter
-            };
+        [bg, label].forEach(el => {
+            el.setScrollFactor(0);
+            el.ignoreCull = true;
         });
 
-        this.refreshClimateDashboard();
+        bg.setInteractive({ useHandCursor: true });
+        bg.on('pointerover', () => {
+            bg.setFillStyle(0x0284c7, 1);
+            bg.setStrokeStyle(1, 0xe0f2fe);
+            label.setColor('#ffffff');
+            const pos = typeof getScreenPos === 'function' ? getScreenPos() : { x, y };
+            this.showTaskTooltip(tooltipText, pos.x, pos.y);
+        });
+        bg.on('pointerout', () => {
+            bg.setFillStyle(0x1e293b, 0.96);
+            bg.setStrokeStyle(1, 0x38bdf8);
+            label.setColor('#7dd3fc');
+            this.hideTaskTooltip();
+        });
+        bg.on('pointerdown', pointer => {
+            pointer?.event?.stopPropagation();
+            this.ignorePlacementPointerUp = true;
+        });
+        return { bg, label };
     }
 
     createNotificationBanner() {
         this.notificationQueue = [];
         this.notificationActive = false;
-        this.notificationPanel = this.add.container(640, 128);
+        this.notificationPanel = this.add.container(640, 108);
         this.notificationPanel.setScrollFactor(0);
         this.notificationPanel.setDepth(3200);
         this.notificationPanel.setVisible(false);
 
-        const bg = this.add.rectangle(0, 0, 460, 54, 0x14532d, 0.96);
+        const bg = this.add.rectangle(0, 0, 520, 60, 0x14532d, 0.96);
         bg.setStrokeStyle(1, 0x4ade80);
-        const text = this.add.text(-210, 0, '', {
+        const text = this.add.text(-242, 0, '', {
             fontSize: '12px', fontFamily: 'Arial', color: '#dcfce7',
-            wordWrap: { width: 365 }
+            wordWrap: { width: 435 }
         }).setOrigin(0, 0.5);
-        const close = this.add.text(220, 0, '✕', {
+        const close = this.add.text(248, 0, '✕', {
             fontSize: '14px', color: '#bbf7d0', backgroundColor: '#166534', padding: { x: 5, y: 2 }
         }).setOrigin(1, 0.5);
         close.setInteractive({ useHandCursor: true });
@@ -2029,355 +2660,131 @@ class GameScene extends Phaser.Scene {
     }
 
     createClimateEventsPanel() {
-        this.eventsPanelVisible = false;
-        const eventPanelX = Math.max(250, Math.min(this.cameras.main.width - 550, this.cameras.main.width * 0.38));
-        this.eventsPanel = this.add.container(eventPanelX, 110);
-        this.eventsPanel.setScrollFactor(0);
-        this.eventsPanel.setDepth(2800);
-        this.eventsPanel.setVisible(false);
+        this.climateEventSystem.createEventsPanel();
+    }
 
-        const bg = this.add.rectangle(0, 0, 520, 300, 0x0f172a, 0.98).setOrigin(0, 0);
-        bg.setDepth(1);
-        bg.setInteractive();
-        bg.on('pointerdown', pointer => pointer?.event?.stopPropagation());
-        const title = this.add.text(18, 14, '⚠️ Climate Events', { fontSize: '18px', color: '#fcd34d', fontStyle: 'bold' });
-        const close = this.add.text(490, 14, '✕', { fontSize: '16px', color: '#f43f5e', backgroundColor: '#1e293b', padding: { x: 5, y: 2 } }).setOrigin(1, 0);
-        close.setDepth(20);
-        close.setInteractive({ useHandCursor: true });
-        close.on('pointerdown', pointer => { pointer?.event?.stopPropagation(); this.toggleClimateEvents(false); });
-
-        this.eventText = this.add.text(18, 52, '', {
-            fontSize: '14px', color: '#f1f5f9', wordWrap: { width: 470 }, lineSpacing: 7
-        });
-        this.eventAction = this.add.text(18, 248, 'Prepare in 2016', {
-            fontSize: '13px', color: '#0f172a', backgroundColor: '#38bdf8', padding: { x: 9, y: 6 }
-        });
-        this.eventAction.setDepth(20);
-        this.eventAction.setInteractive({ useHandCursor: true });
-        this.eventAction.on('pointerdown', pointer => { pointer?.event?.stopPropagation(); this.prepareActiveClimateEvent(); });
-        this.eventsPanel.add([bg, title, close, this.eventText, this.eventAction]);
-        this.repositionClimateEventsPanel = () => {
-            const width = this.cameras.main.width;
-            this.eventsPanel.x = Math.max(250, Math.min(width - 550, width * 0.38));
-        };
-        this.scale.on('resize', this.repositionClimateEventsPanel);
+    onEventActionClick() {
+        this.climateEventSystem.onActionClick();
     }
 
     toggleClimateEvents(forceState) {
-        this.eventsPanelVisible = forceState !== undefined ? !!forceState : !this.eventsPanelVisible;
-        this.eventsPanel.setVisible(this.eventsPanelVisible);
-        this.eventsPanel.setActive(this.eventsPanelVisible);
-        if (this.eventsPanelVisible) {
-            this.repositionClimateEventsPanel?.();
-            this.refreshClimateEventsPanel();
-            this.maybeAnnounceActiveClimateEvent();
-        }
+        this.climateEventSystem.toggleEventsPanel(forceState);
+    }
+
+    getClimateEventSchedule() {
+        return this.climateEventSystem.getSchedule();
+    }
+
+    evaluateClimateEventProgression() {
+        this.climateEventSystem.evaluateProgression();
+    }
+
+    evaluateEventPreparedness(eventId) {
+        return this.climateEventSystem.evaluatePreparedness(eventId);
+    }
+
+    resolveClimateEvent(eventId) {
+        return this.climateEventSystem.resolveEvent(eventId);
     }
 
     maybeAnnounceActiveClimateEvent() {
-        const events = this.gameData.climateEvents;
-        const active = events.active;
-        if (!active || !events[active] || events[active].announced) return;
-        events[active].announced = true;
-        const messages = {
-            heatwave: 'A heatwave has begun in 2026. Elif and Meryem are most vulnerable in areas without shade.',
-            waterCrisis: 'A water crisis has begun. Zeynep’s neighborhood needs rainwater collection and conservation.',
-            flashFlood: 'A flash flood warning is active. Hasan’s neighborhood needs better drainage.'
-        };
-        this.showInfoPanel('Climate Event Begins', messages[active], 'info');
-        this.notify(messages[active], 'warning', 3600);
+        this.climateEventSystem.maybeAnnounceActive();
     }
 
     advanceClimateEvent() {
-        const events = this.gameData.climateEvents;
-        const order = ['heatwave', 'waterCrisis', 'flashFlood'];
-        const currentIndex = Math.max(0, order.indexOf(events.active));
-        const next = order[currentIndex + 1];
-        if (!next) return;
-        events.active = next;
-        events[next].status = 'pending';
-        events[next].announced = false;
-        this.refreshClimateEventsPanel();
-        this.maybeAnnounceActiveClimateEvent();
+        this.climateEventSystem.advanceEvent();
     }
 
     refreshClimateEventsPanel() {
-        const events = this.gameData.climateEvents;
-        const active = events.active || (this.gameData.is2016 ? 'heatwave' : 'heatwave');
-        events.active = active;
-        const details = {
-            heatwave: {
-                title: 'Heatwave — Elif and Meryem are vulnerable',
-                body: 'The 2026 heatwave is strongest in neighborhoods without shade. Travel to 2016 and plant trees or add shade infrastructure before returning.',
-                mission: 'elifHelp'
-            },
-            waterCrisis: {
-                title: 'Water Crisis — Zeynep needs preparation',
-                body: 'Dry conditions are reducing water availability. Rainwater collection, water-saving systems and drought-resistant greens reduce the impact.',
-                mission: 'zeynepHelp'
-            },
-            flashFlood: {
-                title: 'Flash Flood — Hasan needs protection',
-                body: 'Heavy rainfall threatens low-drainage streets. Rain gardens, permeable pavement and collectors reduce local flood risk.',
-                mission: 'hasanHelp'
-            }
-        }[active];
-        const event = events[active];
-        const status = event.prepared
-            ? '✅ Prepared: local impacts are reduced in 2026.'
-            : (this.gameData.is2016
-                ? '🛠️ Next step: build the listed improvements in this neighborhood, then check preparation.'
-                : '⏳ Next step: travel to 2016, build the listed improvements, then return to 2026.');
-        const guidance = this.getMissionGuidance(details.mission);
-        const nextStep = guidance.length ? `\n\nWhat to build:\n${guidance.map(step => `• ${step}`).join('\n')}` : '';
-        this.eventText.setText(`🌡️ ${details.title}\n\n${details.body}${nextStep}\n\n${status}`);
-        this.eventAction.setText(this.gameData.is2016 ? (event.prepared ? 'Next event' : 'Check preparation') : 'Travel to 2016');
-        this.eventAction.setVisible(!event.prepared || this.gameData.is2016);
-        this.eventAction.removeAllListeners('pointerdown');
-        this.eventAction.on('pointerdown', pointer => {
-            pointer?.event?.stopPropagation();
-            if (event.prepared && this.gameData.is2016) this.advanceClimateEvent();
-            else this.prepareActiveClimateEvent();
-        });
+        this.climateEventSystem.refreshEventsPanel();
     }
 
     prepareActiveClimateEvent() {
-        const events = this.gameData.climateEvents;
-        const active = events.active;
-        const missionByEvent = { heatwave: 'elifHelp', waterCrisis: 'zeynepHelp', flashFlood: 'hasanHelp' };
-        if (!this.gameData.is2016) {
-            this.showInfoPanel('Travel Required', 'Return to 2016 to prepare this climate event.', 'info');
-            return;
-        }
-        const progress = this.buildMissionProgress(missionByEvent[active]);
-        if (progress.length && progress.every(item => item.done)) {
-            events[active].prepared = true;
-            events[active].status = 'prepared';
-            events.lastResolved = active;
-            this.showInfoPanel('Climate Event Prepared', 'The relevant neighborhood is better protected in 2026.', 'info');
-            this.refreshClimateEventsPanel();
-        } else {
-            const eventGuidance = {
-                heatwave: 'In 2016, plant a sapling near the school route and place a Shade Awning there. Return to this panel when both improvements are built.',
-                waterCrisis: 'In 2016, place a Rainwater Collector, Water-Saving Infrastructure, and Drought-Resistant Greens near Zeynep\'s neighborhood. Then check this event again.',
-                flashFlood: 'In 2016, place a Cooling Fountain, Permeable Pavement, and Rainwater Collector near Hasan\'s shop. Then check this event again.'
-            }[active] || 'Travel to 2016 and build the listed improvements before checking this event again.';
-            this.showInfoPanel('Preparation Incomplete', eventGuidance, 'info');
-        }
+        this.climateEventSystem.prepareActiveEvent();
+    }
+
+    checkEndgameConditions() {
+        return this.endgameSystem.checkConditions();
+    }
+
+    triggerEndgame(status, reasonKey) {
+        return this.endgameSystem.triggerEndgame(status, reasonKey);
+    }
+
+    hideResultsScreen() {
+        this.endgameSystem.hideResultsScreen();
+    }
+
+    showResultsScreen(summaryData) {
+        this.endgameSystem.showResultsScreen(summaryData);
+    }
+
+    getTutorialSteps() {
+        return this.tutorialSystem.getSteps();
+    }
+
+    shouldAutoStartTutorial() {
+        return this.tutorialSystem.shouldAutoStart();
+    }
+
+    startTutorial(options) {
+        this.tutorialSystem.start(options);
+    }
+
+    enterTutorialStep(stepIndex) {
+        this.tutorialSystem.enterStep(stepIndex);
+    }
+
+    notifyTutorialAction(actionName) {
+        this.tutorialSystem.notifyAction(actionName);
+    }
+
+    advanceTutorialStep() {
+        this.tutorialSystem.advanceStep();
+    }
+
+    finishTutorial(reason = 'completed') {
+        this.tutorialSystem.finish(reason);
+    }
+
+    createTutorialUI() {
+        this.tutorialSystem.createUI();
+    }
+
+    repositionTutorialUI() {
+        this.tutorialSystem.repositionUI();
+    }
+
+    refreshTutorialUI() {
+        this.tutorialSystem.refreshUI();
+    }
+
+    updateTutorialHighlight() {
+        this.tutorialSystem.updateHighlight();
+    }
+
+    destroyTutorialUI() {
+        this.tutorialSystem.destroyUI();
     }
 
     toggleHeatMap(forceState) {
-        this.heatMapVisible = forceState !== undefined ? !!forceState : !this.heatMapVisible;
-        if (this.heatMapOverlay) this.heatMapOverlay.setActive(this.heatMapVisible);
-        if (this.heatMapVisible) {
-            if (!this.heatMapOverlay) {
-                this.heatMapOverlay = this.add.container(0, 0);
-                // The overlay belongs to the world, so it pans with the map.
-                this.heatMapOverlay.setDepth(50);
-                this.heatMapOverlay.setScrollFactor(1);
-                this.heatMapOverlay.setVisible(false);
-                this.heatMapOverlay.setActive(false);
-            }
-            this.heatMapOverlay.setVisible(true);
-            this.updateHeatMap();
-        } else if (this.heatMapOverlay) {
-            this.heatMapOverlay.setVisible(false);
-            this.heatMapOverlay.setActive(false);
-        }
-        if (this.heatMapButton) {
-            this.heatMapButton.setText(`Heat Map: ${this.heatMapVisible ? 'On' : 'Off'}`);
-            this.heatMapButton.setStyle({
-                backgroundColor: this.heatMapVisible ? '#22c55e' : '#64748b'
-            });
-        }
-        if (this.heatMapLegend) {
-            this.heatMapLegend.setVisible(this.heatMapVisible);
-        }
+        this.climateSystem.toggleHeatMap(forceState);
     }
 
     updateHeatMap() {
-        if (!this.heatMapVisible || !this.heatMapOverlay || !this.climateState) return;
-        this.heatMapOverlay.removeAll(true);
-
-        const areas = [
-            // Each zone maps directly to the same six areas used by climateState.localHeat.
-            { x: 500, y: 420, w: 440, h: 300 }, { x: 1060, y: 420, w: 440, h: 300 },
-            { x: 1620, y: 420, w: 440, h: 300 }, { x: 500, y: 820, w: 440, h: 300 },
-            { x: 1060, y: 820, w: 440, h: 300 }, { x: 1620, y: 820, w: 440, h: 300 }
-        ];
-        const scores = this.climateState.localHeat || [];
-        areas.forEach((area, index) => {
-            const score = scores[index] || 0;
-            const color = score > 75 ? 0xef4444 : score > 50 ? 0xf59e0b : score > 25 ? 0xfacc15 : 0x22c55e;
-            const zone = this.add.rectangle(area.x, area.y, area.w, area.h, color, 0.22);
-            zone.setDepth(0);
-            zone.setStrokeStyle(2, color, 0.55);
-            this.heatMapOverlay.add(zone);
-            const label = this.add.text(area.x, area.y, `Heat risk ${score}/100`, {
-                fontSize: '13px', fontFamily: 'Arial', color: '#ffffff',
-                backgroundColor: '#0f172a', padding: { x: 5, y: 3 }
-            }).setOrigin(0.5).setAlpha(0.9);
-            label.setDepth(1);
-            this.heatMapOverlay.add(label);
-        });
+        this.climateSystem.updateHeatMap();
     }
 
     toggleClimateDashboard(forceState) {
-        const next = (forceState !== undefined) ? !!forceState : !this.climateDashboardVisible;
-        this.climateDashboardVisible = next;
-        if (this.climatePanel) {
-            this.climatePanel.setVisible(next);
-            this.climatePanel.setActive(next);
-        }
-        if (!next) {
-            this.toggleHeatMap(false);
-            return;
-        }
-        this.refreshClimateDashboard();
+        this.climateSystem.toggleDashboard(forceState);
     }
 
     refreshClimateDashboardIfVisible() {
-        if (this.climateDashboardVisible && this.climatePanel && this.climatePanel.visible) {
-            this.refreshClimateDashboard();
-        }
+        this.climateSystem.refreshIfVisible();
     }
 
     refreshClimateDashboard() {
-        if (!this.climateIndicatorRows) return;
-
-        // Phase 4 climate model: fictional simulation scores, connected to the shared placement state.
-        const placed = this.placedItems || [];
-        const countType = (type) => placed.filter(p => p.type === type).length;
-        const near = (x, y, radius) => placed.filter(p => Math.hypot(p.x - x, p.y - y) <= radius);
-        const countNear = (types, x, y, radius) => near(x, y, radius).filter(p => types.includes(p.type)).length;
-        const clamp = (value) => Phaser.Math.Clamp(Math.round(value), 0, 100);
-
-        const rainGardens = this.gameData.futureState.rainGardens || 0;
-        const permeablePavements = this.gameData.futureState.permeablePavements || 0;
-        const rainCollectors = this.gameData.futureState.rainCollectors || 0;
-        const waterSaving = this.gameData.futureState.waterSaving || 0;
-        const droughtGreens = this.gameData.futureState.droughtGreens || 0;
-        const matureTrees = this.gameData.futureState.matureTrees || 0;
-        const busStops = this.gameData.futureState.busStops || 0;
-        const bikeLanes = countType('bikeLane');
-        const solarRoofs = countType('solarRoof');
-        const greenRoofs = countType('greenRoof');
-        const shadeAwnings = countType('shadeAwning');
-        const completedMissions = Object.values(this.gameData.missions || {}).filter(Boolean).length;
-
-        // Local heat exposure is sampled at six recognizable neighborhoods, then averaged.
-        // Infrastructure only cools the area around its actual map location.
-        const neighborhoods = [
-            { x: 500, y: 420, base: 72 }, { x: 1060, y: 420, base: 42 },
-            { x: 1620, y: 420, base: 64 }, { x: 500, y: 820, base: 78 },
-            { x: 1060, y: 820, base: 58 }, { x: 1620, y: 820, base: 70 }
-        ];
-        const localHeat = neighborhoods.map(area => {
-            const local = near(area.x, area.y, 360);
-            const cooling = local.reduce((sum, item) => {
-                const effects = { sapling: 9, shadeAwning: 8, greenRoof: 10, fountain: 11, solarRoof: 3, busStop: 2 };
-                return sum + (effects[item.type] || 0);
-            }, 0);
-            return clamp(area.base - cooling);
-        });
-        const urbanHeat = clamp(localHeat.reduce((sum, score) => sum + score, 0) / localHeat.length + (this.gameData.is2016 ? 0 : 8));
-
-        const waterSecurity = clamp(15 + rainGardens * 10 + permeablePavements * 12 + rainCollectors * 18 + waterSaving * 14 + droughtGreens * 8);
-        const cleanEnergy = clamp(10 + solarRoofs * 22 + greenRoofs * 8 + bikeLanes * 3 + (busStops > 0 ? 8 : 0));
-        const carbonFootprint = clamp(100 - (matureTrees * 5 + busStops * 4 + bikeLanes * 6 + solarRoofs * 14 + greenRoofs * 6));
-
-        // Equity rewards coverage across distinct neighborhoods, not only total construction.
-        const coveredAreas = neighborhoods.filter(area => near(area.x, area.y, 360).length > 0).length;
-        const climateEquity = clamp(12 + coveredAreas * 10 + completedMissions * 5);
-        const temperature = this.gameData.temperature ?? 34;
-        const wellbeing = clamp(100 - Math.max(0, temperature - 26) * 6 - urbanHeat * 0.18 + completedMissions * 4);
-
-        this.climateState = {
-            urbanHeat, localHeat, waterSecurity, cleanEnergy, carbonFootprint,
-            climateEquity, wellbeing, updatedAt: Date.now()
-        };
-        const currentEraKey = this.gameData.is2016 ? 'past' : 'future';
-        if (!this.climateBaseline[currentEraKey]) {
-            this.climateBaseline[currentEraKey] = { ...this.climateState };
-        }
-        if (this.heatMapVisible) this.updateHeatMap();
-        const computed = this.climateState;
-        const eraKey = this.gameData.is2016 ? 'past' : 'future';
-        this.climateHistory[eraKey] = { ...computed };
-
-        if (this.climateCompareText) {
-            const past = this.climateHistory.past;
-            const future = this.climateHistory.future;
-            if (past && future) {
-                this.climateCompareText.setText(`2016 → 2026  Heat ${past.urbanHeat} → ${future.urbanHeat}  |  Water ${past.waterSecurity} → ${future.waterSecurity}`);
-            } else {
-                this.climateCompareText.setText('Travel between eras to compare climate simulation values.');
-            }
-            this.climateCompareText.setVisible(!!past && !!future);
-        }
-
-        if (this.climateEraText) {
-            const eraLabel = this.gameData?.is2016 ? '2016 planning → 2026 readiness' : '2026 present climate assessment';
-            this.climateEraText.setText(eraLabel);
-        }
-
-        const scoreToStatus = (id, score) => {
-            if (id === 'carbonFootprint') {
-                if (score <= 25) return 'Excellent — low emissions.';
-                if (score <= 50) return 'Good — emissions are controlled.';
-                if (score <= 75) return 'High — reduce carbon with solar/trees/bikes.';
-                return 'Critical — emissions are too high.';
-            }
-            if (id === 'urbanHeat') {
-                if (score <= 25) return 'Low risk — cool local conditions.';
-                if (score <= 50) return 'Moderate risk — add shade and greenery.';
-                if (score <= 75) return 'High risk — heat exposure is increasing.';
-                return 'Critical — vulnerable areas need cooling.';
-            }
-
-            if (score <= 25) return 'Very low — add more infrastructure.';
-            if (score <= 50) return 'Some progress — keep building.';
-            if (score <= 75) return 'Strong — systems are working.';
-            return 'Excellent — near-resilient city conditions.';
-        };
-
-        const scoreToColor = (id, score) => {
-            // High-wrong indicators use red when high.
-            if (id === 'carbonFootprint' || id === 'urbanHeat') {
-                if (score <= 25) return 0x22c55e; // green
-                if (score <= 50) return 0xfacc15; // yellow
-                if (score <= 75) return 0xf59e0b; // orange
-                return 0xf43f5e; // red
-            }
-
-            // High-is-good uses red when low.
-            if (score <= 25) return 0xef4444;
-            if (score <= 50) return 0xf59e0b;
-            if (score <= 75) return 0xfacc15;
-            return 0x22c55e;
-        };
-
-        Object.entries(this.climateIndicatorRows).forEach(([id, row]) => {
-            const score = Math.round(computed[id] || 0);
-            row.scoreText.setText(`${score}/100`);
-
-            const barWidth = row.barBg.width;
-            const fillW = (barWidth * score) / 100;
-            row.fill.width = fillW;
-            row.fill.setFillStyle(scoreToColor(id, score));
-
-            const baseline = this.climateBaseline[this.gameData.is2016 ? 'past' : 'future'];
-            const baselineScore = baseline ? Math.round(baseline[id] || 0) : score;
-            const delta = score - baselineScore;
-            const direction = delta === 0 ? '• baseline' : (delta > 0 ? `↑ ${delta} since first visit` : `↓ ${Math.abs(delta)} since first visit`);
-            row.status.setText(`${scoreToStatus(id, score)}  ${direction}`);
-
-            // Extra carbon direction hint in the status
-            if (id === 'carbonFootprint') {
-                // Keep the carbon direction explicit because lower is better.
-                row.status.setText(`${scoreToStatus(id, score)}  ${direction}`);
-            }
-        });
+        this.climateSystem.refreshDashboard();
     }
 
     createActionButton(x, y, label, bgColor, callback) {
@@ -2409,7 +2816,16 @@ class GameScene extends Phaser.Scene {
     showLocationInfo(location) {
         this.closeMapOverlayPanels();
         const info = location.getInfo();
-        this.showInfoPanel(info.name, info.description, 'info');
+        this.showInfoPanel(info.name, info.description, 'info', { kind: 'location', location });
+    }
+
+    showWelcomePanel() {
+        this.showInfoPanel(
+            Strings.get('welcomeTitle'),
+            `${Strings.get('welcomeDesc')}\n\n${Strings.get('welcomeTip')}`,
+            'info',
+            { kind: 'welcome' }
+        );
     }
 
     clearInfoPanelContent() {
@@ -2425,23 +2841,22 @@ class GameScene extends Phaser.Scene {
         const event = this.gameData.climateEvents || {};
         const preparedEvent = Object.keys(event).find(key => event[key]?.prepared);
 
-        if (completed) return story.outcome || 'Thank you. Things are much better now.';
+        if (completed) return story.outcome || Strings.get('dialogueDefaultOutcome');
         if (this.gameData.is2016) {
-            if (hasProgress) return `You have already started helping. ${progressCount} objective${progressCount === 1 ? '' : 's'} complete — keep building the remaining infrastructure.`;
-            return 'Travel back to 2016 — your actions here will shape my future. Help me by completing the objectives below.';
+            if (hasProgress) {
+                return progressCount === 1
+                    ? Strings.get('dialogueStartedOne')
+                    : Strings.get('dialogueStartedMany', { count: progressCount });
+            }
+            return Strings.get('dialogueTravelBack');
         }
 
-        const improvedDialogue = {
-            meryem: 'The new route is helping me, but I still need the remaining improvements before I can travel independently.',
-            elif: 'The school route is starting to change, but hot days are still difficult until every objective is complete.',
-            deniz: 'I can see the city beginning to support cycling, but the network is not complete yet.',
-            ayse: 'There is a little more relief in the neighborhood, but we still need more shade and greenery.',
-            hasan: 'Some protection is in place, but heavy rain can still threaten the shop until drainage is complete.',
-            zeynep: 'The neighborhood has begun preparing for dry periods, but our water security is not complete yet.'
-        };
-        if (hasProgress) return improvedDialogue[character.type] || 'I can see the improvements, but my problem is not solved yet.';
-        if (preparedEvent) return `The ${preparedEvent} preparations are helping the city, but my own objectives still need attention.`;
-        return story.problem2026 || 'I still need help.';
+        if (hasProgress) return story.improvedDialogue || Strings.get('dialogueDefaultImproved');
+        if (preparedEvent) {
+            const eventName = Strings.get(`eventName_${preparedEvent}`);
+            return Strings.get('dialogueEventPrepared', { event: eventName });
+        }
+        return story.problem2026 || Strings.get('dialogueDefaultProblem');
     }
 
     showCharacterInfo(character) {
@@ -2458,189 +2873,266 @@ class GameScene extends Phaser.Scene {
         // Dialogue is derived from persistent mission progress and era state.
         const dialogue = this.getClimateMemoryDialogue(character, story, missionKey, progressLines);
 
-        const statusLabel = isCompleted ? '✅ Completed' : (progressLines.some(item => item.done) ? '🔧 In Progress' : (is2016 ? '🛠️ Planning in 2016' : '⚠️ Available'));
+        const statusLabel = isCompleted
+            ? Strings.get('missionStatusCompleted')
+            : (progressLines.some(item => item.done)
+                ? Strings.get('missionStatusInProgress')
+                : (is2016 ? Strings.get('missionStatusPlanning') : Strings.get('missionStatusAvailable')));
 
-        // Compose well-formatted 9-element panel text
-        const lines = [];
-        lines.push(`👤 ${info.name}`);
-        lines.push('');
-        lines.push(`📖 Intro: ${story.intro || info.description || ''}`);
-        lines.push('');
-        lines.push(`📝 Story: ${story.story || ''}`);
-        lines.push('');
+        const headerLines = [];
+        headerLines.push(Strings.get('missionLabelIntro', { text: story.intro || info.description || '' }));
+        headerLines.push('');
+        headerLines.push(Strings.get('missionLabelStory', { text: story.story || '' }));
+        headerLines.push('');
         if (!is2016 || isCompleted) {
-            lines.push(`⚠️ 2026 Problem: ${story.problem2026 || ''}`);
-            lines.push('');
-            lines.push(`🔎 Cause: ${story.cause || ''}`);
-            lines.push('');
+            headerLines.push(Strings.get('missionLabelProblem', { text: story.problem2026 || '' }));
+            headerLines.push('');
+            headerLines.push(Strings.get('missionLabelCause', { text: story.cause || '' }));
+            headerLines.push('');
         }
-        lines.push(`🎯 Objectives:`);
-        (story.objectives || []).forEach((obj, i) => {
-            const done = progressLines[i] && progressLines[i].done;
-            const mark = done ? '✅' : '⬜';
-            lines.push(`   ${mark} ${obj}`);
-        });
-        lines.push('');
-        lines.push(`🌟 Expected Outcome: ${story.outcome || ''}`);
-        lines.push('');
-        lines.push(`💬 "${dialogue}"`);
-        lines.push('');
-        lines.push(`Status: ${statusLabel}`);
+        headerLines.push(Strings.get('missionLabelObjectives'));
+
+        const footerLines = [];
+        footerLines.push('');
+        footerLines.push(Strings.get('missionLabelOutcome', { text: story.outcome || '' }));
+        footerLines.push('');
+        footerLines.push(`💬 "${dialogue}"`);
+        footerLines.push('');
+        footerLines.push(Strings.get('missionLabelStatus', { status: statusLabel }));
 
         const guidance = this.getMissionGuidance(missionKey);
-        lines.push('');
-        lines.push('➡️ Next step:');
+        const doneCount = progressLines.filter(item => item.done).length;
+        const totalCount = progressLines.length;
+        const allObjectivesDone = totalCount > 0 && doneCount === totalCount;
+        const reward = this.getMissionReward(missionKey);
+        const canClaimReward = !isCompleted && allObjectivesDone;
+
+        footerLines.push('');
+        footerLines.push(Strings.get('missionLabelNextStep'));
         if (isCompleted) {
-            lines.push('   Return to 2026 to see how these improvements changed the resident\'s daily life.');
-        } else if (!is2016) {
-            lines.push('   Travel to 2016, build the unchecked improvements below, then return to 2026.');
+            footerLines.push(Strings.get('missionNextCompleted'));
+        } else if (canClaimReward) {
+            footerLines.push(Strings.get('missionNextClaim', { reward }));
+        } else if (!this.canCompleteMissionInCurrentEra(progressLines)) {
+            footerLines.push(Strings.get('missionNextTravel'));
         } else {
-            lines.push(...guidance.map((step, index) => {
+            footerLines.push(...guidance.map((step, index) => {
                 const done = progressLines[index] && progressLines[index].done;
                 return `   ${done ? '✅' : '•'} ${step}`;
             }));
         }
 
-        const panelText = lines.join('\n');
+        this.showInfoPanel(info.name, headerLines.join('\n'), 'mission', { kind: 'character', character });
+        this.renderCharacterTaskRows(progressLines, footerLines.join('\n'));
 
-        // Mission action button: only allow completion in 2026 if objectives are satisfied,
-        // or auto-complete when player is in 2016 and has built the required infrastructure.
         this.actionBtnMission.removeAllListeners('pointerdown');
-        this.actionBtnMission.setText(isCompleted ? '✅ Mission Complete' : '🤝 Check Mission');
-        this.actionBtnMission.on('pointerdown', () => this.completeMission(missionKey));
+        this.actionBtnMission.removeAllListeners('pointerover');
+        this.actionBtnMission.removeAllListeners('pointerout');
+        if (isCompleted) {
+            this.actionBtnMission.setText(Strings.get('missionBtnCompleteReward', { reward }));
+            this.actionBtnMission.setStyle({
+                backgroundColor: '#14532d',
+                color: '#86efac',
+                fontStyle: 'bold'
+            });
+            this.actionBtnMission.setAlpha(0.92);
+            if (this.actionBtnMission.input) this.actionBtnMission.input.enabled = false;
+        } else if (canClaimReward) {
+            this.actionBtnMission.setText(Strings.get('missionBtnClaimReward', { reward }));
+            this.actionBtnMission.setStyle({
+                backgroundColor: '#22c55e',
+                color: '#0f172a',
+                fontStyle: 'bold'
+            });
+            this.actionBtnMission.setAlpha(1);
+            if (this.actionBtnMission.input) this.actionBtnMission.input.enabled = true;
+            this.actionBtnMission.on('pointerover', () => this.actionBtnMission.setStyle({ backgroundColor: '#4ade80' }));
+            this.actionBtnMission.on('pointerout', () => this.actionBtnMission.setStyle({ backgroundColor: '#22c55e' }));
+            this.actionBtnMission.on('pointerdown', (pointer) => {
+                pointer?.event?.stopPropagation();
+                this.completeMission(missionKey, { isAuto: false });
+            });
+        } else {
+            this.actionBtnMission.setText(Strings.get('missionAutoProgressBadge', {
+                done: doneCount,
+                total: totalCount,
+                reward
+            }));
+            this.actionBtnMission.setStyle({
+                backgroundColor: '#1e293b',
+                color: '#94a3b8',
+                fontStyle: 'normal'
+            });
+            this.actionBtnMission.setAlpha(0.85);
+            if (this.actionBtnMission.input) this.actionBtnMission.input.enabled = false;
+        }
         this.actionBtnMission.setVisible(true);
+        this.notifyTutorialAction('characterOpened');
+    }
 
-        this.showInfoPanel(info.name, panelText, 'mission');
+    renderCharacterTaskRows(tasks, footerText) {
+        if (!this.infoTasksContainer || !this.infoFooterText) return;
+        this.infoTasksContainer.removeAll(true);
+        this._infoTaskIconEntries = [];
+
+        let curY = Math.ceil(this.infoBody?.height || 0) + 4;
+        (tasks || []).forEach(task => {
+            const mark = task.done ? '✅' : '⬜';
+            const rowText = this.add.text(6, curY, `${mark} ${task.title}`, {
+                fontSize: '13px',
+                fontFamily: 'Arial',
+                color: task.done ? '#86efac' : '#f1f5f9',
+                lineSpacing: 3,
+                wordWrap: { width: this.infoMaskWidth - 36 }
+            }).setOrigin(0, 0);
+            rowText.setScrollFactor(0);
+            rowText.ignoreCull = true;
+
+            const rowH = Math.max(22, Math.ceil(rowText.height || 18));
+            const iconY = curY + Math.min(10, Math.floor(rowH / 2));
+            const infoBtn = this.createTaskInfoIcon(
+                this.infoMaskWidth - 12,
+                iconY,
+                task.tooltip,
+                () => ({
+                    x: (this.panelX - 168) + (this.infoMaskWidth - 12),
+                    y: (this.infoBodyTop ?? (this.panelY - 72)) + (this.infoScrollInner?.y || 0) + iconY
+                })
+            );
+            this.infoTasksContainer.add([rowText, infoBtn.bg, infoBtn.label]);
+            this._infoTaskIconEntries.push({ bg: infoBtn.bg, relY: iconY });
+            curY += rowH + 6;
+        });
+
+        this.infoFooterText.setText(footerText || '');
+        this.infoFooterText.setPosition(0, curY + 2);
+        this.infoFooterText.setLineSpacing(5);
+        this.infoFooterText.setVisible(true);
+
+        this._infoContentHeight = curY + 2 + Math.ceil(this.infoFooterText.height || 0);
+        this.refreshInfoScroll();
     }
 
     // Build per-objective progress based on actual placed infrastructure in shared game state.
     buildMissionProgress(missionKey) {
-        const placed = this.placedItems || [];
-        const progress = [];
-
-        const countType = (type) => placed.filter(p => p.type === type).length;
-
-        switch (missionKey) {
-            case 'meryemHelp': {
-                // Objective 1: bus stop near her home (x:440, y:380). Allow within ~400px.
-                const hasNearBusStop = placed.some(p =>
-                    p.type === 'busStop' &&
-                    Math.abs(p.x - 440) < 400 && Math.abs(p.y - 380) < 400
-                );
-                // Objective 2: shade trees along walking route (saplings planted).
-                const hasShade = countType('sapling') >= 2;
-                progress.push({ done: hasNearBusStop });
-                progress.push({ done: hasShade });
-                break;
-            }
-            case 'elifHelp': {
-                // Trees + shade awnings near the school (x:1620, y:420).
-                const nearSchool = placed.filter(p =>
-                    Math.abs(p.x - 1620) < 400 && Math.abs(p.y - 420) < 400
-                );
-                progress.push({ done: nearSchool.some(p => p.type === 'sapling') });
-                progress.push({ done: nearSchool.some(p => p.type === 'shadeAwning') });
-                break;
-            }
-            case 'denizHelp': {
-                progress.push({ done: countType('bikeLane') >= 2 });
-                progress.push({ done: countType('bikeLane') >= 4 });
-                break;
-            }
-            case 'ayseHelp': {
-                progress.push({ done: countType('sapling') >= 3 });
-                progress.push({ done: countType('greenRoof') >= 1 });
-                progress.push({ done: countType('shadeAwning') >= 1 || countType('sapling') >= 5 });
-                break;
-            }
-            case 'hasanHelp': {
-                const nearShop = placed.filter(p =>
-                    Math.abs(p.x - 500) < 400 && Math.abs(p.y - 820) < 400
-                );
-
-                // Objective 1: rain gardens (use fountain as a rain-absorbing green element)
-                progress.push({ done: nearShop.some(p => p.type === 'fountain') });
-
-                // Objective 2: permeable pavement
-                progress.push({ done: nearShop.some(p => p.type === 'permeablePavement') });
-
-                // Objective 3: rainwater collection infrastructure
-                progress.push({ done: nearShop.some(p => p.type === 'rainCollector') });
-
-                break;
-            }
-            case 'zeynepHelp': {
-                const nearZeynep = placed.filter(p =>
-                    Math.abs(p.x - 500) < 400 && Math.abs(p.y - 1220) < 400
-                );
-
-                // Objective 1: rainwater harvesting systems
-                progress.push({ done: nearZeynep.some(p => p.type === 'rainCollector') });
-
-                // Objective 2: water-saving infrastructure
-                progress.push({ done: nearZeynep.some(p => p.type === 'waterSaving') });
-
-                // Objective 3: drought-resistant green spaces
-                progress.push({ done: nearZeynep.some(p => p.type === 'droughtGreen') });
-
-                break;
-            }
-            default:
-                break;
+        if (typeof TaskRegistry !== 'undefined') {
+            return TaskRegistry.getTasksForMission(this, missionKey);
         }
-        return progress;
+        return [];
     }
 
     resetInfoScroll() {
         this.infoScrollOffset = 0;
-        if (this.infoBody) this.infoBody.y = 0;
+        if (this.infoScrollInner) this.infoScrollInner.y = 0;
+    }
+
+    syncInfoTaskIconInputs() {
+        if (!this._infoTaskIconEntries) return;
+        const visibleHeight = this.infoMaskHeight || 120;
+        const panelVisible = !!this.infoPanelBg?.visible;
+        this._infoTaskIconEntries.forEach(entry => {
+            if (!entry.bg?.input) return;
+            const visY = entry.relY - this.infoScrollOffset;
+            entry.bg.input.enabled = panelVisible && visY >= 4 && visY <= visibleHeight - 4;
+        });
+    }
+
+    updateInfoScrollbar() {
+        if (!this.infoScrollTrack || !this.infoScrollThumb) return;
+        const hasScroll = this.infoScrollMax > 1 && !!this.infoPanelBg?.visible;
+        this.infoScrollTrack.setVisible(hasScroll);
+        this.infoScrollThumb.setVisible(hasScroll);
+        if (!hasScroll) return;
+        const trackTop = this._infoScrollTrackTop ?? (this.infoBodyTop + 26);
+        const trackH = this._infoScrollTrackH ?? 96;
+        const visibleH = this.infoMaskHeight || 148;
+        const totalH = visibleH + this.infoScrollMax;
+        const thumbH = Math.max(22, Math.round((visibleH / Math.max(1, totalH)) * trackH));
+        this.infoScrollThumb.setSize(8, thumbH);
+        this.infoScrollThumb.setDisplaySize?.(8, thumbH);
+        this.infoScrollThumb.updateDisplayOrigin?.();
+        const travel = Math.max(0, trackH - thumbH);
+        const ratio = this.infoScrollMax > 0 ? (this.infoScrollOffset / this.infoScrollMax) : 0;
+        this.infoScrollThumb.y = trackTop + thumbH / 2 + ratio * travel;
     }
 
     refreshInfoScroll() {
         if (!this.infoBody) return;
 
-        const totalHeight = this.infoBody.height || 0;
-        const visibleHeight = this.infoMaskHeight || 120;
+        const baseHeight = Math.max(this.infoBody.height || 0, this._infoContentHeight || 0);
+        const visibleHeight = this.infoMaskHeight || 148;
+        const totalHeight = baseHeight > visibleHeight ? (baseHeight + 18) : baseHeight;
         this.infoScrollMax = Math.max(0, totalHeight - visibleHeight);
 
         // Clamp current offset after text reflow
         this.infoScrollOffset = Phaser.Math.Clamp(this.infoScrollOffset, 0, this.infoScrollMax);
-        this.infoBody.y = -this.infoScrollOffset;
+        if (this.infoScrollInner) {
+            this.infoScrollInner.y = -this.infoScrollOffset;
+        }
+        this.syncInfoTaskIconInputs();
 
         const hasScroll = this.infoScrollMax > 1;
         if (this.infoScrollUpBtn) this.infoScrollUpBtn.setVisible(hasScroll && this.infoScrollOffset > 0);
         if (this.infoScrollDownBtn) this.infoScrollDownBtn.setVisible(hasScroll && this.infoScrollOffset < this.infoScrollMax);
+        this.updateInfoScrollbar();
     }
 
     scrollInfo(deltaY) {
         if (this.infoScrollMax <= 0) return;
 
+        this.hideTaskTooltip();
         this.infoScrollOffset = Phaser.Math.Clamp(this.infoScrollOffset + deltaY, 0, this.infoScrollMax);
-        this.infoBody.y = -this.infoScrollOffset;
+        if (this.infoScrollInner) {
+            this.infoScrollInner.y = -this.infoScrollOffset;
+        }
+        this.syncInfoTaskIconInputs();
 
         if (this.infoScrollUpBtn) this.infoScrollUpBtn.setVisible(this.infoScrollOffset > 0);
         if (this.infoScrollDownBtn) this.infoScrollDownBtn.setVisible(this.infoScrollOffset < this.infoScrollMax);
+        this.updateInfoScrollbar();
     }
 
-    showInfoPanel(title, text, mode = 'info') {
+    showInfoPanel(title, text, mode = 'info', meta = null) {
+        this.hideTaskTooltip();
+        this._infoPanelState = meta || { kind: mode };
         this.infoPanelBg.setVisible(true);
         this.infoPanelBorder.setVisible(true);
         this.infoTitle.setVisible(true);
         this.infoBody.setVisible(true);
         this.closeBtn.setVisible(true);
 
+        if (this.infoTasksContainer) this.infoTasksContainer.removeAll(true);
+        this._infoTaskIconEntries = [];
+        if (this.infoFooterText) {
+            this.infoFooterText.setText('');
+            this.infoFooterText.setVisible(false);
+        }
+
         this.infoTitle.setText(String(title || ''));
-        this.infoTitle.setFontSize(mode === 'mission' ? '18px' : '19px');
+        this.infoTitle.setFontSize('16px');
 
         // Reset and refresh scroll viewport before/after text is set
         this.resetInfoScroll();
         this.infoBody.setText(String(text || ''));
         this.infoBody.setLineSpacing(mode === 'mission' ? 5 : 4);
+        this._infoContentHeight = Math.ceil(this.infoBody.height || 0);
         this.refreshInfoScroll();
 
         [this.actionBtn1, this.actionBtn2, this.actionBtnMission].forEach(b => b.setVisible(false));
 
         if (mode === 'timeMachine') {
+            const chargesFull = (this.gameData?.tmCharges || 0) >= (this.gameData?.maxTmCharges || 4);
+            this.actionBtn1.setText(Strings.get('tmBtnTravel'));
+            this.actionBtn2.setText(chargesFull
+                ? Strings.get('tmBtnBuyFull', { max: this.gameData?.maxTmCharges || 4 })
+                : Strings.get('tmBtnBuy'));
+            this.actionBtn2.setStyle({
+                backgroundColor: chargesFull ? '#334155' : '#facc15',
+                color: chargesFull ? '#94a3b8' : '#0f172a',
+                fontStyle: chargesFull ? 'normal' : 'bold'
+            });
+            this.actionBtn2.setAlpha(chargesFull ? 0.85 : 1);
+            this.actionBtn1.setStyle({ fontStyle: 'bold', color: '#0f172a' });
             this.actionBtn1.setVisible(true);
             this.actionBtn2.setVisible(true);
         } else if (mode === 'mission') {
@@ -2649,17 +3141,109 @@ class GameScene extends Phaser.Scene {
     }
 
     hideInfoPanel() {
+        this.hideTaskTooltip();
+        this._infoPanelState = null;
         this.infoPanelBg.setVisible(false);
         this.infoPanelBorder.setVisible(false);
         this.infoTitle.setVisible(false);
         this.infoBody.setVisible(false);
         this.closeBtn.setVisible(false);
+        if (this.infoTasksContainer) this.infoTasksContainer.removeAll(true);
+        this._infoTaskIconEntries = [];
+        if (this.infoFooterText) this.infoFooterText.setVisible(false);
         [this.actionBtn1, this.actionBtn2, this.actionBtnMission].forEach(b => b.setVisible(false));
 
         if (this.infoScrollUpBtn) this.infoScrollUpBtn.setVisible(false);
         if (this.infoScrollDownBtn) this.infoScrollDownBtn.setVisible(false);
+        if (this.infoScrollTrack) this.infoScrollTrack.setVisible(false);
+        if (this.infoScrollThumb) this.infoScrollThumb.setVisible(false);
 
         this.deselectAll();
+    }
+
+    applyLanguage() {
+        this.hideTaskTooltip();
+        if (Array.isArray(this.notificationQueue)) {
+            this.notificationQueue = [];
+        }
+        this.dismissNotification?.();
+        this.hud?.refreshLanguage(this.gameData);
+
+        if (this.plusBtn) {
+            this.plusBtn.setText(Strings.get('urbanPlanningBtn'));
+        }
+        this.refreshUrbanPlanningItemTexts();
+        this.renderUrbanPlanningCards();
+        if (!this.urbanPlanningPanelVisible) {
+            this.setContainerInputEnabled(this.planningPanel, false);
+        }
+
+        if (this.cancelPlacementBtn) {
+            this.cancelPlacementBtn.setText(Strings.get('cancelEsc'));
+        }
+        if (this.placementMode?.active && this.placementMode.item) {
+            const pointer = this.input.activePointer;
+            if (pointer) this.updatePlacementGhost(pointer);
+        }
+
+        if (this.locations) {
+            this.locations.forEach(loc => {
+                if (loc.nameKey && loc.descKey) {
+                    loc.setLocalizedInfo(Strings.get(loc.nameKey), Strings.get(loc.descKey));
+                }
+            });
+        }
+        if (this.busStopsData) {
+            this.busStopsData.forEach(stop => {
+                if (stop.nameKey) stop.name = Strings.get(stop.nameKey);
+            });
+        }
+        if (this.busRoute) {
+            this.busRoute.forEach(wp => {
+                if (wp.stopNameKey) wp.stopName = Strings.get(wp.stopNameKey);
+            });
+        }
+        if (this.transitBus?.statusText) {
+            if (this.transitBus.state === 'boarding') {
+                const stopName = this.transitBus.currentStopNameKey
+                    ? Strings.get(this.transitBus.currentStopNameKey)
+                    : '';
+                this.transitBus.statusText.setText(Strings.get('busBoarding', { stopName }));
+            } else {
+                this.transitBus.statusText.setText(Strings.get('busEnRoute'));
+            }
+        }
+
+        if (this.characters) {
+            this.characters.forEach(chr => {
+                const localized = this.getLocalizedCharacterStory(chr.type);
+                chr.name = localized.name;
+                chr.description = localized.intro;
+                chr.storyData = localized;
+            });
+        }
+
+        this.climateSystem.applyLanguage();
+
+        this.climateEventSystem.applyLanguage();
+
+        if (this.infoPanelBg?.visible && this._infoPanelState) {
+            const state = this._infoPanelState;
+            if (state.kind === 'character' && state.character) {
+                this.showCharacterInfo(state.character);
+            } else if (state.kind === 'location' && state.location) {
+                this.showLocationInfo(state.location);
+            } else if (state.kind === 'timeMachine') {
+                this.openTimeMachinePanel();
+            } else if (state.kind === 'welcome') {
+                this.showWelcomePanel();
+            }
+        }
+
+        this.endgameSystem.applyLanguage();
+        this.tutorialSystem.applyLanguage();
+        this.scienceCardSystem?.applyLanguage();
+        this.glossarySystem?.applyLanguage();
     }
 
     deselectAll() {
@@ -2673,58 +3257,143 @@ class GameScene extends Phaser.Scene {
         }
     }
 
-    update(time, delta) {
-        if (Phaser.Input.Keyboard.JustDown(this.escKey)) {
-            if (this.placementMode && this.placementMode.active) {
-                this.cancelPlacementMode();
-            } else if (this.urbanPlanningPanelVisible) {
-                this.toggleUrbanPlanningPanel(false);
-            } else {
-                this.hideInfoPanel();
-            }
+    syncHudTemperature(temp) {
+        if (!this.hud) return;
+        const threshold = temp >= 40 ? 'h' : temp >= 35 ? 'w' : 'c';
+        const tempKey = `${temp.toFixed(1)}_${threshold}_${this.gameData.is2016 ? 1 : 0}`;
+        if (tempKey !== this._lastHudTempKey) {
+            this._lastHudTempKey = tempKey;
+            this.hud.updateTemperature(temp, this.gameData.is2016);
         }
+    }
+
+    computeBaseTemperature(includeDiurnal = true) {
+        return this.climateSystem.computeBaseTemperature(includeDiurnal);
+    }
+
+    updateLiveTemperature() {
+        const temp = this.computeBaseTemperature(true);
+        this.gameData.temperature = temp;
+        this.syncHudTemperature(temp);
+        return temp;
+    }
+
+    handleGameEsc() {
+        if (this.glossarySystem?.isOpen()) {
+            this.glossarySystem.closeGlossary();
+            return true;
+        }
+        if (this.scienceCardSystem?.isJournalOpen()) {
+            this.scienceCardSystem.closeJournal();
+            return true;
+        }
+        if (this.placementMode && this.placementMode.active) {
+            this.cancelPlacementMode();
+            this._suppressEscUntil = performance.now() + 140;
+            return true;
+        }
+        if (this.eventsPanelVisible) {
+            this.toggleClimateEvents(false);
+            this._suppressEscUntil = performance.now() + 140;
+            return true;
+        }
+        if (this.climateDashboardVisible) {
+            this.toggleClimateDashboard(false);
+            this._suppressEscUntil = performance.now() + 140;
+            return true;
+        }
+        if (this.urbanPlanningPanelVisible) {
+            this.toggleUrbanPlanningPanel(false);
+            this._suppressEscUntil = performance.now() + 140;
+            return true;
+        }
+        if (this.infoPanelBg?.visible) {
+            this.hideInfoPanel();
+            this._suppressEscUntil = performance.now() + 140;
+            return true;
+        }
+        return false;
+    }
+
+    update(time, delta) {
+        if (this.gameData?.gameEnded) return;
+        const clampedDelta = Math.min(delta, 100);
+        const frameFactor = clampedDelta / (1000 / 60);
 
         if (this.placementMode && this.placementMode.active) {
             this.updatePlacementGhost(this.input.activePointer);
         }
 
         const cam = this.cameras.main;
-        const camSpeed = 10 * this.gameData.speed;
-        if (this.cursors.left.isDown || this.wasd.left.isDown) cam.scrollX -= camSpeed;
-        if (this.cursors.right.isDown || this.wasd.right.isDown) cam.scrollX += camSpeed;
-        if (this.cursors.up.isDown || this.wasd.up.isDown) cam.scrollY -= camSpeed;
-        if (this.cursors.down.isDown || this.wasd.down.isDown) cam.scrollY += camSpeed;
-
-        const realSecondsPassed = (delta / 1000) * this.gameData.speed;
-        this.timeAccumulator += realSecondsPassed;
-        this.autosaveAccumulator += delta;
-        if (this.autosaveAccumulator >= 15000) {
-            this.autosaveAccumulator = 0;
-            this.saveGame();
+        const camSpeed = 10 * this.gameData.speed * frameFactor;
+        const modalBlockingKeys = this.glossarySystem?.isOpen() || this.scienceCardSystem?.isJournalOpen();
+        if (!modalBlockingKeys) {
+            if (this.cursors.left.isDown || this.wasd.left.isDown) cam.scrollX -= camSpeed;
+            if (this.cursors.right.isDown || this.wasd.right.isDown) cam.scrollX += camSpeed;
+            if (this.cursors.up.isDown || this.wasd.up.isDown) cam.scrollY -= camSpeed;
+            if (this.cursors.down.isDown || this.wasd.down.isDown) cam.scrollY += camSpeed;
         }
 
-        if (this.timeAccumulator >= 1.0) {
-            const minutesPassed = Math.floor(this.timeAccumulator);
-            this.timeAccumulator -= minutesPassed;
-
-            this.gameData.minute += minutesPassed;
-
-            if (this.gameData.minute >= 60) {
-                const hoursPassed = Math.floor(this.gameData.minute / 60);
-                this.gameData.minute %= 60;
-                this.gameData.hour += hoursPassed;
-
-                if (this.gameData.hour >= 24) {
-                    this.gameData.hour %= 24;
-                    this.gameData.day += 1;
-                }
+        const now = performance.now();
+        const tutorialActive = !!(this.tutorialState && this.tutorialState.active);
+        if (tutorialActive) {
+            // Freeze game clock, autosave accumulation, and event schedule during tutorial
+            this._lastClockTimestamp = now;
+            this.tutorialSystem.checkCameraPan();
+        } else {
+            const rawClockDelta = this._lastClockTimestamp
+                ? Math.max(0, Math.min(now - this._lastClockTimestamp, 2500))
+                : delta;
+            this._lastClockTimestamp = now;
+            const activeClock = this.gameData.eraClocks[this.getActiveEraKey()];
+            const realSecondsPassed = (rawClockDelta / 1000) * this.gameData.speed;
+            activeClock.timeAccumulator = (activeClock.timeAccumulator || 0) + realSecondsPassed;
+            this.timeAccumulator = activeClock.timeAccumulator;
+            this.autosaveAccumulator += rawClockDelta;
+            if (this.autosaveAccumulator >= 15000) {
+                this.autosaveAccumulator = 0;
+                this.saveGame();
             }
 
-            this.hud.updateClock(this.gameData.day, this.gameData.hour, this.gameData.minute);
+            if (activeClock.timeAccumulator >= 1.0) {
+                const prevHour = activeClock.hour;
+                const minutesPassed = Math.floor(activeClock.timeAccumulator);
+                activeClock.timeAccumulator -= minutesPassed;
+                activeClock.elapsedMinutes = (activeClock.elapsedMinutes || 0) + minutesPassed;
+                activeClock.minute += minutesPassed;
+
+                if (activeClock.minute >= 60) {
+                    const hoursPassed = Math.floor(activeClock.minute / 60);
+                    activeClock.minute %= 60;
+                    activeClock.hour += hoursPassed;
+
+                    if (activeClock.hour >= 24) {
+                        const daysPassed = Math.floor(activeClock.hour / 24);
+                        activeClock.hour %= 24;
+                        activeClock.day += daysPassed;
+                    }
+                }
+
+                this.syncActiveEraClockToGameData();
+                this.hud.updateClock(this.gameData.day, this.gameData.hour, this.gameData.minute);
+                const prevTempDisplay = Number.isFinite(this.gameData.temperature)
+                    ? this.gameData.temperature.toFixed(1)
+                    : null;
+                const liveTempNow = this.updateLiveTemperature();
+                const tempDisplayChanged = liveTempNow.toFixed(1) !== prevTempDisplay;
+                if (activeClock.hour !== prevHour || tempDisplayChanged) {
+                    this.refreshClimateDashboard();
+                }
+                if (this.gameData.is2016) {
+                    this.evaluateClimateEventProgression();
+                    if (this.gameData.gameEnded) return;
+                }
+            }
         }
 
         // 1. Two-way traffic right-hand movement & smooth intersection turning
         if (this.cars) {
+            const carTurnChance = 1 - Math.pow(1 - 0.08, frameFactor);
             this.cars.forEach(car => {
                 // Safe following distance (anti-bunching)
                 let isBlocked = false;
@@ -2766,15 +3435,17 @@ class GameScene extends Phaser.Scene {
                 }
 
                 const actualSpeed = isBlocked ? (car.speed * 0.25) : car.speed;
-                car.sprite.x += (car.vx / car.speed) * actualSpeed * this.gameData.speed;
-                car.sprite.y += (car.vy / car.speed) * actualSpeed * this.gameData.speed;
+                const step = actualSpeed * this.gameData.speed * frameFactor;
+                const carTurnTolerance = Math.max(3, step * 0.6);
+                car.sprite.x += (car.vx / car.speed) * step;
+                car.sprite.y += (car.vy / car.speed) * step;
 
                 // Intersection turning logic preserving correct right-hand lanes
                 this.roadX.forEach(rx => {
                     this.roadY.forEach(ry => {
                         // Check if car reaches intersection center
                         if (car.axis === 'h') {
-                            if (Math.abs(car.sprite.x - rx) < 3 && Math.random() < 0.08) {
+                            if (Math.abs(car.sprite.x - rx) < carTurnTolerance && Math.random() < carTurnChance) {
                                 // Turn to vertical road
                                 car.axis = 'v';
                                 car.roadX = rx;
@@ -2786,7 +3457,7 @@ class GameScene extends Phaser.Scene {
                                 car.sprite.setAngle(car.dir === 1 ? 90 : 270);
                             }
                         } else {
-                            if (Math.abs(car.sprite.y - ry) < 3 && Math.random() < 0.08) {
+                            if (Math.abs(car.sprite.y - ry) < carTurnTolerance && Math.random() < carTurnChance) {
                                 // Turn to horizontal road
                                 car.axis = 'h';
                                 car.roadY = ry;
@@ -2811,16 +3482,19 @@ class GameScene extends Phaser.Scene {
 
         // Sidewalk Pedestrian Movement
         if (this.pedestrians) {
+            const pedTurnChance = 1 - Math.pow(1 - 0.05, frameFactor);
             this.pedestrians.forEach(ped => {
-                ped.sprite.x += ped.vx * this.gameData.speed;
-                ped.sprite.y += ped.vy * this.gameData.speed;
+                const pedStep = ped.speed * this.gameData.speed * frameFactor;
+                const pedTurnTolerance = Math.max(4, pedStep * 0.6);
+                ped.sprite.x += ped.vx * this.gameData.speed * frameFactor;
+                ped.sprite.y += ped.vy * this.gameData.speed * frameFactor;
 
                 // Turn corners at crosswalk intersections
                 this.roadX.forEach(rx => {
                     this.roadY.forEach(ry => {
                         const targetX = rx + ped.sideOffset;
                         const targetY = ry + ped.sideOffset;
-                        if (Math.abs(ped.sprite.x - targetX) < 4 && Math.abs(ped.sprite.y - targetY) < 4 && Math.random() < 0.05) {
+                        if (Math.abs(ped.sprite.x - targetX) < pedTurnTolerance && Math.abs(ped.sprite.y - targetY) < pedTurnTolerance && Math.random() < pedTurnChance) {
                             if (ped.axis === 'h') {
                                 ped.axis = 'v';
                                 ped.vx = 0;
@@ -2846,24 +3520,7 @@ class GameScene extends Phaser.Scene {
         this.updateTransitBus(delta);
 
         // Keep the HUD temperature connected to the same infrastructure state as the dashboard.
-        const coolingCounts = (this.placedItems || []).reduce((counts, item) => {
-            counts[item.type] = (counts[item.type] || 0) + 1;
-            return counts;
-        }, {});
-        let baseTemp = this.gameData.is2016 ? 34 : 42;
-        baseTemp -= (this.gameData.futureState.matureTrees || 0) * 0.5;
-        baseTemp -= (coolingCounts.shadeAwning || 0) * 0.25;
-        baseTemp -= (coolingCounts.greenRoof || 0) * 0.35;
-        baseTemp -= (coolingCounts.fountain || 0) * 0.35;
-        baseTemp -= (coolingCounts.sapling || 0) * (this.gameData.is2016 ? 0.1 : 0.5);
-
-        if (this.gameData.hour >= 12 && this.gameData.hour <= 17) {
-            baseTemp += 4;
-        } else if (this.gameData.hour < 6 || this.gameData.hour > 21) {
-            baseTemp -= 5;
-        }
-        this.gameData.temperature = baseTemp;
-        this.hud.updateTemperature(baseTemp, this.gameData.is2016);
+        this.updateLiveTemperature();
 
         // Keep wellbeing indicator responsive while the dashboard is open.
         if (this.eventsPanelVisible && time >= (this.climateEventsNextRefreshAt || 0)) {
@@ -2882,14 +3539,16 @@ class GameScene extends Phaser.Scene {
     updateTransitBus(delta) {
         if (!this.transitBus || !this.transitBus.sprite) return;
         const bus = this.transitBus;
-        const speed = bus.speed * this.gameData.speed;
+        const clampedDelta = Math.min(delta, 100);
+        const frameFactor = clampedDelta / (1000 / 60);
+        const speed = bus.speed * this.gameData.speed * frameFactor;
 
         // If currently stopped at a bus stop
         if (bus.state === 'boarding') {
             bus.stopTimer -= (delta / 1000) * this.gameData.speed;
             if (bus.stopTimer <= 0) {
                 bus.state = 'driving';
-                bus.statusText.setText('🚌 Line 42: En Route');
+                bus.statusText.setText(Strings.get('busEnRoute'));
                 bus.statusText.setColor('#38bdf8');
             }
             return;

@@ -18,14 +18,16 @@
             display: flex;
             justify-content: center;
             align-items: center;
-            min-height: 100vh;
-            padding: 16px;
+            width: 100vw;
+            height: 100vh;
+            padding: 12px;
+            overflow: hidden;
             color: #f8fafc;
         }
 
         #game-container {
-            width: 100%;
-            max-width: 1280px;
+            width: min(calc(100vw - 24px), calc((100vh - 24px) * 16 / 9), 1280px);
+            height: min(calc(100vh - 24px), calc((100vw - 24px) * 9 / 16), 720px);
             aspect-ratio: 16 / 9;
             border: 2px solid #334155; /* Soft modern slate border */
             border-radius: 8px;
@@ -45,13 +47,23 @@
     <div id="game-container"></div>
 
     <!-- Game Scripts -->
-    <script src="src/data/strings.js"></script>
-    <script src="src/assets/graphics.js"></script>
-    <script src="src/objects/HUD.js"></script>
-    <script src="src/objects/Location.js"></script>
-    <script src="src/objects/Character.js"></script>
-    <script src="src/scenes/MenuScene.js"></script>
-    <script src="src/scenes/GameScene.js"></script>
-    <script src="src/main.js"></script>
+    <script src="src/data/strings.js?v=p142"></script>
+    <script src="src/data/tasks.js?v=p142"></script>
+    <script src="src/data/scienceCards.js?v=p15"></script>
+    <script src="src/data/glossary.js?v=p15"></script>
+    <script src="src/assets/graphics.js?v=p142"></script>
+    <script src="src/systems/SaveSystem.js?v=p142"></script>
+    <script src="src/systems/ScienceCardSystem.js?v=p142"></script>
+    <script src="src/systems/GlossarySystem.js?v=p142"></script>
+    <script src="src/systems/ClimateSystem.js?v=p142"></script>
+    <script src="src/systems/ClimateEventSystem.js?v=p142"></script>
+    <script src="src/systems/EndgameSystem.js?v=p142"></script>
+    <script src="src/systems/TutorialSystem.js?v=p142"></script>
+    <script src="src/objects/HUD.js?v=p142"></script>
+    <script src="src/objects/Location.js?v=p142"></script>
+    <script src="src/objects/Character.js?v=p142"></script>
+    <script src="src/scenes/MenuScene.js?v=p142"></script>
+    <script src="src/scenes/GameScene.js?v=p142"></script>
+    <script src="src/main.js?v=p142"></script>
 </body>
 </html>

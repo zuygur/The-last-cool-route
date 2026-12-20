@@ -7,11 +7,85 @@ class MenuScene extends Phaser.Scene {
 
     init(data) {
         this.fromGame = data?.fromGame || false;
+        this.reopenLanguageModal = data?.reopenLanguageModal || false;
+        this.reopenScienceJournal = data?.reopenScienceJournal || false;
+        this.scienceCardId = data?.scienceCardId || null;
+        this.returnToGlossaryTermId = data?.returnToGlossaryTermId || null;
+        this.reopenGlossary = data?.reopenGlossary || false;
+        this.glossaryTermId = data?.glossaryTermId || null;
+        this.glossaryQuery = data?.glossaryQuery || '';
+        this.glossaryReturnToJournal = data?.glossaryReturnToJournal || false;
+        this.glossaryReturnCardId = data?.glossaryReturnCardId || null;
+        this._isRestartingForLang = false;
     }
 
     create() {
+        const activeRunScene = this.fromGame ? this.scene.get('GameScene') : null;
+        this.scienceCardSystem = typeof ScienceCardSystem !== 'undefined'
+            ? new ScienceCardSystem(this, { dataScene: activeRunScene })
+            : null;
+        this.glossarySystem = typeof GlossarySystem !== 'undefined'
+            ? new GlossarySystem(this, { dataScene: activeRunScene, scienceCardSystem: this.scienceCardSystem })
+            : null;
+        this.scienceCardSystem?.setGlossarySystem?.(this.glossarySystem);
+        this.modalContainer = null;
+
+        if (this._onMenuShutdown) {
+            this.events.off(Phaser.Scenes.Events.SHUTDOWN, this._onMenuShutdown);
+        }
+        this._onMenuShutdown = () => {
+            if (this._onEscKeyDown && this.input?.keyboard) {
+                this.input.keyboard.off('keydown-ESC', this._onEscKeyDown, this);
+            }
+            this._onEscKeyDown = null;
+            if (this.modalContainer) {
+                this.modalContainer.destroy();
+                this.modalContainer = null;
+            }
+            if (!this._isRestartingForLang && this.fromGame && this.scene.isPaused('GameScene')) {
+                this.scene.resume('GameScene');
+            }
+        };
+        this.events.once(Phaser.Scenes.Events.SHUTDOWN, this._onMenuShutdown);
+
+        // Unified single-layer ESC handler for both Title Screen and In-Game Menu
+        if (this.input?.keyboard) {
+            if (this._onEscKeyDown) {
+                this.input.keyboard.off('keydown-ESC', this._onEscKeyDown, this);
+            }
+            this._onEscKeyDown = (event) => {
+                if (event?.repeat) return;
+                if (!this.scene.isActive('MenuScene')) return;
+                if (this._suppressEscUntil && typeof performance !== 'undefined' && performance.now() < this._suppressEscUntil) return;
+                if (this.modalContainer) {
+                    this.modalContainer.destroy();
+                    this.modalContainer = null;
+                    if (typeof performance !== 'undefined') {
+                        this._suppressEscUntil = performance.now() + 180;
+                    }
+                    return;
+                }
+                if (this.glossarySystem?.isOpen()) {
+                    this.glossarySystem.closeGlossary();
+                    return;
+                }
+                if (this.scienceCardSystem?.isJournalOpen()) {
+                    this.scienceCardSystem.closeJournal();
+                    return;
+                }
+                if (this.fromGame) {
+                    this.scene.stop();
+                }
+            };
+            this.input.keyboard.on('keydown-ESC', this._onEscKeyDown, this);
+        }
+
         if (this.fromGame) {
             // --- IN-GAME MENU (Accessed via top-right Menu button during gameplay) ---
+            if (this.scene.isActive('GameScene') && !this.scene.isPaused('GameScene')) {
+                this.scene.pause('GameScene');
+            }
+
             // Semi-transparent overlay with high depth so it sits above everything
             const overlay = this.add.rectangle(640, 360, 1280, 720, 0x000000, 0.75);
             overlay.setDepth(2000);
@@ -21,70 +95,103 @@ class MenuScene extends Phaser.Scene {
                 if (pointer && pointer.event) pointer.event.stopPropagation();
             });
 
-            const panel = this.add.rectangle(640, 360, 480, 520, 0x0f172a, 0.98);
+            const panel = this.add.rectangle(640, 360, 480, 628, 0x0f172a, 0.98);
             panel.setDepth(2001);
             panel.setScrollFactor(0);
             panel.setStrokeStyle(2, 0x38bdf8);
 
-            const title = this.add.text(640, 135, '⚙️ Game Menu', {
-                fontSize: '26px',
+            this.add.text(640, 90, Strings.get('gameMenuTitle'), {
+                fontSize: '25px',
                 fontFamily: 'Arial',
                 color: '#38bdf8',
                 fontStyle: 'bold'
             }).setOrigin(0.5).setDepth(2002).setScrollFactor(0);
 
-            let startY = 200;
-            const spacing = 55;
+            let startY = 140;
+            const spacing = 44;
 
-            this.createInGameButton(640, startY, 'Resume Game', () => {
+            this.createInGameButton(640, startY, Strings.get('resume'), () => {
                 this.scene.stop();
             });
             startY += spacing;
 
-            this.createInGameButton(640, startY, 'Settings', () => this.showPlaceholderModal('Settings', '⚙️ Game Settings\n\n• Audio Volume: 80%\n• Graphics Quality: High (Pixel Art)\n• Fullscreen Mode: Enabled\n• Heatwave Particle Effects: Active'));
+            this.createInGameButton(640, startY, Strings.get('scienceJournalBtn'), () => {
+                this.scienceCardSystem?.openJournal();
+            });
             startY += spacing;
 
-            this.createInGameButton(640, startY, 'Language / Dil', () => this.showLanguageModal());
+            this.createInGameButton(640, startY, Strings.get('glossaryBtn'), () => {
+                this.glossarySystem?.openGlossary();
+            });
             startY += spacing;
 
-            this.createInGameButton(640, startY, 'Help & Controls', () => this.showPlaceholderModal('Help & Controls', '📖 Game Guide & Controls\n\n• Pan Map: Click and drag anywhere on the map.\n• Time Machine: Travel between 2016 Past and 2026 Present to shape urban planning.\n• Urban Planning (+): Open bottom-right planning menu to plant trees, add bus stops, bike lanes, solar & green roofs.\n• Missions: Click characters (Meryem, Deniz, Elif) and locations to help residents survive the heatwave!'));
+            this.createInGameButton(640, startY, Strings.get('settings'), () => {
+                this.showPlaceholderModal(Strings.get('settings'), Strings.get('settingsBody'));
+            });
             startY += spacing;
 
-            this.createInGameButton(640, startY, 'Save Game', () => {
+            this.createInGameButton(640, startY, Strings.get('languageMenu'), () => this.showLanguageModal());
+            startY += spacing;
+
+            this.createInGameButton(640, startY, Strings.get('replayTutorial'), () => {
+                const gameScene = this.scene.get('GameScene');
+                this.scene.stop();
+                if (gameScene && !gameScene.gameData?.gameEnded) {
+                    gameScene.startTutorial({ isReplay: true, startStep: 0 });
+                }
+            });
+            startY += spacing;
+
+            this.createInGameButton(640, startY, Strings.get('helpControls'), () => {
+                this.showPlaceholderModal(Strings.get('helpControls'), Strings.get('helpControlsBody'));
+            });
+            startY += spacing;
+
+            this.createInGameButton(640, startY, Strings.get('saveGame'), () => {
                 const gameScene = this.scene.get('GameScene');
                 const saved = gameScene?.saveGame(true);
-                this.showPlaceholderModal('Save Game', saved
-                    ? '💾 Game saved successfully on this device.\n\nYour city, missions, climate events, economy, and camera position were stored.'
-                    : '⚠️ Save failed. Local storage is unavailable on this device.');
+                this.showPlaceholderModal(
+                    Strings.get('saveGame'),
+                    saved ? Strings.get('saveSuccessModal') : Strings.get('saveFailModal')
+                );
             });
-            startY += spacing + 10;
+            startY += spacing + 12;
 
-            const closeBtn = this.add.text(640, startY, 'Close Menu', {
+            const closeBtn = this.add.text(640, startY, Strings.get('closeMenu'), {
                 fontSize: '15px',
                 fontFamily: 'Arial',
-                color: '#0f172a',
-                backgroundColor: '#f43f5e',
+                color: '#ffffff',
+                fontStyle: 'bold',
+                backgroundColor: '#be123c',
                 padding: { x: 22, y: 9 }
             }).setOrigin(0.5).setDepth(2002).setScrollFactor(0);
             closeBtn.setInteractive({ useHandCursor: true });
+            closeBtn.on('pointerover', () => closeBtn.setStyle({ backgroundColor: '#e11d48' }));
+            closeBtn.on('pointerout', () => closeBtn.setStyle({ backgroundColor: '#be123c' }));
             closeBtn.on('pointerdown', (pointer) => {
                 if (pointer && pointer.event) pointer.event.stopPropagation();
                 this.scene.stop();
             });
 
-            // ESC key support to close menu
-            if (this.input.keyboard) {
-                this.escKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.ESC);
-                this.escKey.on('down', () => {
-                    this.scene.stop();
+            if (this.reopenGlossary) {
+                this.glossarySystem?.openGlossary({
+                    termId: this.glossaryTermId,
+                    searchQuery: this.glossaryQuery,
+                    returnToJournal: this.glossaryReturnToJournal,
+                    returnJournalCardId: this.glossaryReturnCardId
                 });
+            } else if (this.reopenScienceJournal) {
+                this.scienceCardSystem?.openJournal(this.scienceCardId, {
+                    returnToGlossaryTermId: this.returnToGlossaryTermId
+                });
+            } else if (this.reopenLanguageModal) {
+                this.showLanguageModal();
             }
-
         } else {
-            // --- INITIAL TITLE SCREEN (Clean & Minimal per requirement) ---
+            // --- INITIAL TITLE SCREEN ---
             this.add.rectangle(640, 360, 1280, 720, 0x1a0a00);
 
-            const title = this.add.text(640, 220, '42°C', {
+            const title = this.add.text(640, 180, Strings.get('titleMain'), {
                 fontSize: '96px',
                 fontFamily: 'Arial',
                 color: '#ff6b6b',
@@ -92,29 +199,118 @@ class MenuScene extends Phaser.Scene {
             });
             title.setOrigin(0.5, 0.5);
 
-            const subtitle = this.add.text(640, 310, 'The Last Cool Route', {
+            const subtitle = this.add.text(640, 266, Strings.get('titleSub'), {
                 fontSize: '32px',
                 fontFamily: 'Arial',
                 color: '#ffffff'
             });
             subtitle.setOrigin(0.5, 0.5);
 
-            this.createButton(640, 420, 'Start Game', () => {
-                this.scene.start('GameScene');
+            this.tutorialToggleOn = typeof SaveSystem !== 'undefined' && typeof SaveSystem.getEffectiveTutorialPref === 'function'
+                ? SaveSystem.getEffectiveTutorialPref()
+                : true;
+
+            this.createButton(640, 326, Strings.get('startGame'), () => {
+                this.scene.start('GameScene', {
+                    loadSaved: false,
+                    forceTutorial: this.tutorialToggleOn
+                });
             });
 
-            this.createButton(640, 490, 'Continue', () => {
-                this.scene.start('GameScene', { loadSaved: true });
+            const hasValidSave = typeof GameScene !== 'undefined' && typeof GameScene.hasValidSavedGame === 'function'
+                ? GameScene.hasValidSavedGame()
+                : false;
+
+            if (hasValidSave) {
+                this.createButton(640, 380, Strings.get('continue'), () => {
+                    this.scene.start('GameScene', { loadSaved: true });
+                });
+            } else {
+                const disabledContinue = this.add.text(640, 380, Strings.get('continue'), {
+                    fontSize: '18px',
+                    fontFamily: 'Arial',
+                    color: '#64748b',
+                    backgroundColor: '#1e293b',
+                    padding: { x: 28, y: 10 }
+                }).setOrigin(0.5, 0.5);
+                disabledContinue.setAlpha(0.7);
+                this.add.text(640, 412, Strings.get('noSavedGame'), {
+                    fontSize: '12px',
+                    fontFamily: 'Arial',
+                    color: '#94a3b8'
+                }).setOrigin(0.5, 0.5);
+            }
+
+            const getToggleStyle = (enabled) => ({
+                color: enabled ? '#86efac' : '#cbd5e1',
+                backgroundColor: enabled ? '#14532d' : '#1e293b'
+            });
+            const tutorialToggleBtn = this.add.text(
+                640,
+                448,
+                Strings.get(this.tutorialToggleOn ? 'titleTutorialOn' : 'titleTutorialOff'),
+                {
+                    fontSize: '16px',
+                    fontFamily: 'Arial',
+                    ...getToggleStyle(this.tutorialToggleOn),
+                    padding: { x: 22, y: 8 }
+                }
+            ).setOrigin(0.5, 0.5);
+            tutorialToggleBtn.setInteractive({ useHandCursor: true });
+            tutorialToggleBtn.on('pointerover', () => {
+                tutorialToggleBtn.setStyle({
+                    backgroundColor: this.tutorialToggleOn ? '#166534' : '#334155'
+                });
+            });
+            tutorialToggleBtn.on('pointerout', () => {
+                tutorialToggleBtn.setStyle(getToggleStyle(this.tutorialToggleOn));
+            });
+            tutorialToggleBtn.on('pointerdown', (pointer) => {
+                if (pointer && pointer.event) pointer.event.stopPropagation();
+                this.tutorialToggleOn = !this.tutorialToggleOn;
+                if (typeof SaveSystem !== 'undefined' && typeof SaveSystem.saveTutorialPrefToStorage === 'function') {
+                    SaveSystem.saveTutorialPrefToStorage(this.tutorialToggleOn);
+                }
+                tutorialToggleBtn.setText(Strings.get(this.tutorialToggleOn ? 'titleTutorialOn' : 'titleTutorialOff'));
+                tutorialToggleBtn.setStyle(getToggleStyle(this.tutorialToggleOn));
+            });
+            this.tutorialToggleBtn = tutorialToggleBtn;
+
+            this.createButton(640, 500, Strings.get('scienceJournalBtn'), () => {
+                this.scienceCardSystem?.openJournal();
+            });
+
+            this.createButton(640, 554, Strings.get('glossaryBtn'), () => {
+                this.glossarySystem?.openGlossary();
+            });
+
+            this.createButton(640, 608, `🌐 ${Strings.get('languageMenu')}`, () => {
+                this.showLanguageModal();
             });
 
             // Credits
-            this.add.text(640, 660, 'A Mediterranean heatwave simulation • 2026', {
+            this.add.text(640, 668, Strings.get('titleCredits'), {
                 fontSize: '14px',
                 fontFamily: 'Arial',
-                color: '#666666'
+                color: '#94a3b8'
             }).setOrigin(0.5, 0.5);
 
             this.createHeatWaves();
+
+            if (this.reopenGlossary) {
+                this.glossarySystem?.openGlossary({
+                    termId: this.glossaryTermId,
+                    searchQuery: this.glossaryQuery,
+                    returnToJournal: this.glossaryReturnToJournal,
+                    returnJournalCardId: this.glossaryReturnCardId
+                });
+            } else if (this.reopenScienceJournal) {
+                this.scienceCardSystem?.openJournal(this.scienceCardId, {
+                    returnToGlossaryTermId: this.returnToGlossaryTermId
+                });
+            } else if (this.reopenLanguageModal) {
+                this.showLanguageModal();
+            }
         }
     }
 
@@ -187,44 +383,72 @@ class MenuScene extends Phaser.Scene {
             if (pointer && pointer.event) pointer.event.stopPropagation();
         });
 
-        const box = this.add.rectangle(0, 0, 500, 300, 0x0f172a, 0.95);
-        box.setStrokeStyle(2, 0x38bdf8);
-
-        const title = this.add.text(0, -110, titleText, {
-            fontSize: '22px',
-            fontFamily: 'Arial',
-            color: '#38bdf8',
-            fontStyle: 'bold'
-        }).setOrigin(0.5);
-
-        const content = this.add.text(0, -15, contentText, {
-            fontSize: '15px',
+        const content = this.add.text(0, 0, contentText, {
+            fontSize: '14px',
             fontFamily: 'Arial',
             color: '#f8fafc',
-            align: 'center',
-            wordWrap: { width: 440 }
+            align: 'left',
+            lineSpacing: 5,
+            wordWrap: { width: 492 }
+        }).setOrigin(0.5, 0);
+
+        const bodyH = Math.ceil(content.height || 140);
+        const boxW = 556;
+        const boxH = Math.max(320, Math.min(540, bodyH + 156));
+        const topY = -boxH / 2;
+
+        const box = this.add.rectangle(0, 0, boxW, boxH, 0x0f172a, 0.97);
+        box.setStrokeStyle(2, 0x38bdf8);
+
+        const title = this.add.text(0, topY + 34, titleText, {
+            fontSize: '21px',
+            fontFamily: 'Arial',
+            color: '#38bdf8',
+            fontStyle: 'bold',
+            wordWrap: { width: boxW - 48 },
+            align: 'center'
         }).setOrigin(0.5);
 
-        const closeBtn = this.add.text(0, 105, 'Close', {
+        const divider = this.add.rectangle(0, topY + 62, boxW - 48, 1, 0x334155, 0.9);
+        content.setPosition(0, topY + 78);
+
+        const closeBtn = this.add.text(0, boxH / 2 - 36, Strings.get('closeBtn'), {
             fontSize: '15px',
             fontFamily: 'Arial',
             color: '#0f172a',
+            fontStyle: 'bold',
             backgroundColor: '#38bdf8',
-            padding: { x: 20, y: 8 }
+            padding: { x: 24, y: 8 }
         }).setOrigin(0.5);
         closeBtn.setInteractive({ useHandCursor: true });
+        closeBtn.on('pointerover', () => closeBtn.setStyle({ backgroundColor: '#7dd3fc' }));
+        closeBtn.on('pointerout', () => closeBtn.setStyle({ backgroundColor: '#38bdf8' }));
         closeBtn.on('pointerdown', (pointer) => {
             if (pointer && pointer.event) pointer.event.stopPropagation();
             container.destroy();
+            if (this.modalContainer === container) this.modalContainer = null;
         });
 
-        container.add([overlay, box, title, content, closeBtn]);
+        container.add([overlay, box, title, divider, content, closeBtn]);
         this.modalContainer = container;
+    }
+
+    switchLanguage(lang) {
+        if (lang !== 'en' && lang !== 'tr') return;
+        if (Strings.currentLang === lang) return;
+        Strings.setLang(lang);
+        if (this.fromGame) {
+            const gameScene = this.scene.get('GameScene');
+            gameScene?.applyLanguage?.();
+        }
+        this._isRestartingForLang = true;
+        this.scene.restart({ fromGame: this.fromGame, reopenLanguageModal: true });
     }
 
     showLanguageModal() {
         if (this.modalContainer) this.modalContainer.destroy();
 
+        const isEn = Strings.currentLang === 'en';
         const container = this.add.container(640, 360);
         container.setDepth(3000);
         container.setScrollFactor(0);
@@ -238,55 +462,64 @@ class MenuScene extends Phaser.Scene {
         const box = this.add.rectangle(0, 0, 480, 280, 0x0f172a, 0.95);
         box.setStrokeStyle(2, 0x38bdf8);
 
-        const title = this.add.text(0, -100, '🌍 Language / Dil Seçimi', {
+        const title = this.add.text(0, -100, Strings.get('languageModalTitle'), {
             fontSize: '20px',
             fontFamily: 'Arial',
             color: '#38bdf8',
             fontStyle: 'bold'
         }).setOrigin(0.5);
 
-        const btnEn = this.add.text(0, -35, '🇬🇧 English (Active)', {
+        const btnEn = this.add.text(0, -35, isEn ? Strings.get('langEnActive') : Strings.get('langEnOption'), {
             fontSize: '16px',
             fontFamily: 'Arial',
-            color: '#0f172a',
-            backgroundColor: '#34d399',
+            color: isEn ? '#0f172a' : '#f8fafc',
+            fontStyle: isEn ? 'bold' : 'normal',
+            backgroundColor: isEn ? '#34d399' : '#334155',
             padding: { x: 25, y: 8 }
         }).setOrigin(0.5);
         btnEn.setInteractive({ useHandCursor: true });
+        if (!isEn) {
+            btnEn.on('pointerover', () => btnEn.setStyle({ backgroundColor: '#475569' }));
+            btnEn.on('pointerout', () => btnEn.setStyle({ backgroundColor: '#334155' }));
+        }
         btnEn.on('pointerdown', (pointer) => {
             if (pointer && pointer.event) pointer.event.stopPropagation();
-            btnEn.setText('🇬🇧 English (Selected)');
+            this.switchLanguage('en');
         });
 
-        const btnTr = this.add.text(0, 25, '🇹🇷 Türkçe (Coming Soon)', {
+        const btnTr = this.add.text(0, 25, !isEn ? Strings.get('langTrActive') : Strings.get('langTrOption'), {
             fontSize: '16px',
             fontFamily: 'Arial',
-            color: '#f8fafc',
-            backgroundColor: '#334155',
-            padding: { x: 20, y: 8 }
+            color: !isEn ? '#0f172a' : '#f8fafc',
+            fontStyle: !isEn ? 'bold' : 'normal',
+            backgroundColor: !isEn ? '#34d399' : '#334155',
+            padding: { x: 25, y: 8 }
         }).setOrigin(0.5);
         btnTr.setInteractive({ useHandCursor: true });
+        if (isEn) {
+            btnTr.on('pointerover', () => btnTr.setStyle({ backgroundColor: '#475569' }));
+            btnTr.on('pointerout', () => btnTr.setStyle({ backgroundColor: '#334155' }));
+        }
         btnTr.on('pointerdown', (pointer) => {
             if (pointer && pointer.event) pointer.event.stopPropagation();
-            btnTr.setText('🇹🇷 Türkçe (Selected!)');
-            btnEn.setText('🇬🇧 English');
-            btnEn.setBackgroundColor('#334155');
-            btnEn.setColor('#f8fafc');
-            btnTr.setBackgroundColor('#38bdf8');
-            btnTr.setColor('#0f172a');
+            this.switchLanguage('tr');
         });
 
-        const closeBtn = this.add.text(0, 95, 'Close', {
+        const closeBtn = this.add.text(0, 95, Strings.get('closeBtn'), {
             fontSize: '14px',
             fontFamily: 'Arial',
             color: '#0f172a',
-            backgroundColor: '#94a3b8',
-            padding: { x: 16, y: 6 }
+            fontStyle: 'bold',
+            backgroundColor: '#cbd5e1',
+            padding: { x: 18, y: 7 }
         }).setOrigin(0.5);
         closeBtn.setInteractive({ useHandCursor: true });
+        closeBtn.on('pointerover', () => closeBtn.setStyle({ backgroundColor: '#f1f5f9' }));
+        closeBtn.on('pointerout', () => closeBtn.setStyle({ backgroundColor: '#cbd5e1' }));
         closeBtn.on('pointerdown', (pointer) => {
             if (pointer && pointer.event) pointer.event.stopPropagation();
             container.destroy();
+            if (this.modalContainer === container) this.modalContainer = null;
         });
 
         container.add([overlay, box, title, btnEn, btnTr, closeBtn]);

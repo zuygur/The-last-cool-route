@@ -26,14 +26,14 @@ class Character {
         const textureKey = `char_${this.type}`;
         this.sprite = this.scene.add.sprite(this.x, this.y, textureKey);
         this.sprite.setInteractive({ useHandCursor: true });
-        this.sprite.setDepth(200);
+        this.sprite.setDepth(250);
 
         // Add label above character
         // Keep the text plain and put its background in a separate container
         // to avoid Phaser WebGL culling errors during camera movement.
         this.label = this.scene.add.container(this.x, this.y - 30);
         this.label.ignoreCull = true;
-        this.label.setDepth(200);
+        this.label.setDepth(251);
 
         const labelText = this.scene.add.text(0, 0, this.name, {
             fontSize: '14px',
@@ -48,25 +48,37 @@ class Character {
             labelText.width + 8, labelText.height + 4, 0x000000, 1);
         labelBg.setOrigin(0.5, 0.5);
         labelBg.setName('background');
+        labelBg.setInteractive({ useHandCursor: true });
 
         this.label.add([labelBg, labelText]);
 
         // Status indicator (optional)
         this.updateStatusIcon();
 
-        // Click handler
-        this.sprite.on('pointerdown', () => this.select());
+        const handleSelect = (pointer) => {
+            if (this.scene.placementMode?.active) {
+                pointer?.event?.stopPropagation();
+                this.scene.ignorePlacementPointerUp = true;
+                this.scene.tryPlaceItem(pointer);
+                return;
+            }
+            pointer?.event?.stopPropagation();
+            this.select();
+        };
+
+        // Click handlers on both sprite and nameplate so buildings behind NPCs don't steal clicks
+        this.sprite.on('pointerdown', handleSelect);
+        labelBg.on('pointerdown', handleSelect);
 
         // Hover effects
-        this.sprite.on('pointerover', () => {
+        const handleOver = () => {
             this.sprite.setTint(0xcccccc);
             if (this.pointerHintText) this.pointerHintText.destroy();
             this.pointerHintText = this.scene.add.text(this.x, this.y - 50, '👆', {
                 fontSize: '16px'
-            }).setDepth(201).setOrigin(0.5).setAlpha(0.8);
-        });
-
-        this.sprite.on('pointerout', () => {
+            }).setDepth(202).setOrigin(0.5).setAlpha(0.8);
+        };
+        const handleOut = () => {
             if (!this.isSelected) {
                 this.sprite.clearTint();
             }
@@ -74,12 +86,21 @@ class Character {
                 this.pointerHintText.destroy();
                 this.pointerHintText = null;
             }
-        });
+        };
+
+        this.sprite.on('pointerover', handleOver);
+        this.sprite.on('pointerout', handleOut);
+        labelBg.on('pointerover', handleOver);
+        labelBg.on('pointerout', handleOut);
 
         return this.sprite;
     }
 
     select() {
+        if (this.scene.selectedLocation) {
+            this.scene.selectedLocation.deselect();
+            this.scene.selectedLocation = null;
+        }
         if (this.scene.selectedCharacter) {
             this.scene.selectedCharacter.deselect();
         }

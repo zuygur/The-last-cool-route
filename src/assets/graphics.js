@@ -374,6 +374,131 @@ const Graphics = {
         return key;
     },
 
+    createPermeablePavementTexture(scene, key = 'item_permeablePavement') {
+        const graphics = scene.make.graphics({ x: 0, y: 0, add: false });
+        // Porous drainage base showing water-permeable joints
+        graphics.fillStyle(0x0284c7, 1);
+        graphics.fillRect(0, 0, 38, 26);
+
+        // Staggered interlocking paver blocks
+        for (let row = 0; row < 3; row += 1) {
+            const y = 2 + row * 8;
+            const offset = (row % 2) * 5;
+            for (let col = 0; col < 3; col += 1) {
+                const x = 2 + col * 12 + (row % 2 === 1 && col === 2 ? -2 : offset > 0 ? 2 : 0);
+                const w = 9;
+                graphics.fillStyle((row + col) % 2 === 0 ? 0x94a3b8 : 0x64748b, 1);
+                graphics.fillRect(Math.min(x, 27), y, w, 6);
+            }
+        }
+
+        // Cyan infiltration droplets along joints
+        graphics.fillStyle(0x7dd3fc, 1);
+        graphics.fillRect(12, 7, 2, 2);
+        graphics.fillRect(25, 15, 2, 2);
+        graphics.fillRect(18, 22, 2, 2);
+
+        graphics.lineStyle(1, 0x38bdf8, 0.9);
+        graphics.strokeRect(0, 0, 38, 26);
+        graphics.generateTexture(key, 38, 26);
+        graphics.destroy();
+        return key;
+    },
+
+    createRainCollectorTexture(scene, key = 'item_rainCollector') {
+        const graphics = scene.make.graphics({ x: 0, y: 0, add: false });
+        // Tank shadow base
+        graphics.fillStyle(0x0f172a, 0.6);
+        graphics.fillRect(4, 28, 22, 4);
+
+        // Cistern barrel body (deep teal)
+        graphics.fillStyle(0x0f766e, 1);
+        graphics.fillRect(5, 8, 20, 22);
+        graphics.fillStyle(0x14b8a6, 1);
+        graphics.fillRect(6, 13, 18, 2);
+        graphics.fillRect(6, 22, 18, 2);
+
+        // Catchment lid & blue water funnel at top
+        graphics.fillStyle(0xcbd5e1, 1);
+        graphics.fillRect(4, 4, 22, 5);
+        graphics.fillStyle(0x38bdf8, 1);
+        graphics.fillRect(7, 5, 16, 3);
+
+        // Vertical water-level gauge window
+        graphics.fillStyle(0x0c4a6e, 1);
+        graphics.fillRect(13, 11, 4, 15);
+        graphics.fillStyle(0x7dd3fc, 1);
+        graphics.fillRect(14, 15, 2, 10);
+
+        // Spout tap on right side
+        graphics.fillStyle(0xfacc15, 1);
+        graphics.fillRect(25, 24, 4, 2);
+        graphics.fillRect(27, 25, 2, 3);
+
+        graphics.generateTexture(key, 30, 34);
+        graphics.destroy();
+        return key;
+    },
+
+    createWaterSavingTexture(scene, key = 'item_waterSaving') {
+        const graphics = scene.make.graphics({ x: 0, y: 0, add: false });
+        // Rooftop greywater recycling housing
+        graphics.fillStyle(0x475569, 1);
+        graphics.fillRect(0, 0, 36, 28);
+        graphics.fillStyle(0xe2e8f0, 1);
+        graphics.fillRect(2, 2, 32, 24);
+
+        // Dual blue filtration tanks
+        graphics.fillStyle(0x0284c7, 1);
+        graphics.fillRect(5, 5, 10, 18);
+        graphics.fillRect(18, 5, 10, 18);
+        graphics.fillStyle(0x7dd3fc, 1);
+        graphics.fillRect(7, 8, 6, 4);
+        graphics.fillRect(20, 8, 6, 4);
+
+        // Connecting pipe & eco-efficiency status bar
+        graphics.fillStyle(0x0f172a, 1);
+        graphics.fillRect(14, 13, 5, 3);
+        graphics.fillStyle(0x22c55e, 1);
+        graphics.fillRect(30, 6, 3, 16);
+
+        graphics.generateTexture(key, 36, 28);
+        graphics.destroy();
+        return key;
+    },
+
+    createDroughtGreenTexture(scene, key = 'item_droughtGreen') {
+        const graphics = scene.make.graphics({ x: 0, y: 0, add: false });
+        // Terracotta / stone xeriscape planter bed
+        graphics.fillStyle(0x9a3412, 1);
+        graphics.fillRect(0, 0, 42, 24);
+        graphics.fillStyle(0xfde68a, 1);
+        graphics.fillRect(2, 2, 38, 20);
+
+        // Pebble texture
+        graphics.fillStyle(0xd97706, 0.65);
+        graphics.fillCircle(8, 6, 2);
+        graphics.fillCircle(34, 17, 2);
+        graphics.fillCircle(21, 5, 2);
+
+        // Drought-tolerant succulents / agave clusters
+        const clusters = [
+            [11, 13, 5, 0x65a30d, 0xa3e635],
+            [22, 13, 6, 0x15803d, 0x84cc16],
+            [33, 10, 4, 0x4d7c0f, 0xbef264]
+        ];
+        clusters.forEach(([cx, cy, r, outer, inner]) => {
+            graphics.fillStyle(outer, 1);
+            graphics.fillCircle(cx, cy, r);
+            graphics.fillStyle(inner, 1);
+            graphics.fillCircle(cx, cy, Math.max(2, r - 2));
+        });
+
+        graphics.generateTexture(key, 42, 24);
+        graphics.destroy();
+        return key;
+    },
+
     preloadAssets(scene) {
         this.createApartmentBlockTexture(scene, 'loc_residential_2016', 0xf1f5f9, 0xe11d48);
         this.createApartmentBlockTexture(scene, 'loc_residential_2026', 0xe2e8f0, 0x991b1b);
@@ -407,5 +532,9 @@ const Graphics = {
         this.createSolarRoofTexture(scene);
         this.createGreenRoofTexture(scene);
         this.createFountainTexture(scene);
+        this.createPermeablePavementTexture(scene);
+        this.createRainCollectorTexture(scene);
+        this.createWaterSavingTexture(scene);
+        this.createDroughtGreenTexture(scene);
     }
 };
